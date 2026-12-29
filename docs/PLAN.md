@@ -187,3 +187,14 @@ prototype on the UP5K (5.3k LUTs, 128 KB SPRAM hosts both trivially) once P4
 infrastructure exists. Standalone requantizer (E) and sky130 port of bare v1 (F)
 are dead unless G2 catastrophically fails; F's cross-process datapoint falls out
 of G1/G2 harden reports for free anyway.
+
+## Retarget: IHP TTIHP27a (branch `ttihp27a`, 2026-12-29)
+
+TTSKY26c/d/e and TTGF26c–g all closed without a v2 submission. TTIHP27a (IHP SG13,
+`ihp-sg13cmos5l`) is the only open shuttle: closes 2027-03-08, chips ~2027-08-23.
+Retarget is config-only, RTL unchanged: workflows from `ttihp-verilog-template` @ 3b87b05
+(`tt-gds-action@ttihp27a`, `pdk: ihp-sg13cmos5l`), LibreLane 3 config keys, IHP cell
+models for GL sim, no power ports in `tb.v` (IHP netlists have none), cocotb 2.1.0.
+IHP tiles are ~202x155 um vs sky130 167x108 (~1.7x area), so try **1x2** first
+(v2 was 103% of a sky130 1x2); fall back to 2x2 if it overflows or misses timing.
+cocotb RTL suite: 14/14 pass after the retarget.

@@ -11,7 +11,7 @@ by the golden model.
 The same file drives three targets:
   - cocotb (test/test.py::test_real_layer_vectors) — RTL, today
   - the TT FPGA breakout via the demoboard MicroPython SDK — when purchased
-  - the actual sky130 silicon — when it comes back from the shuttle
+  - the actual silicon — when it comes back from the shuttle
 
 Quantization scheme (documented deviations from TFLite in brackets):
   - weights: per-tensor symmetric int8           [TFLite: per-channel]

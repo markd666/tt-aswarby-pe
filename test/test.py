@@ -357,7 +357,7 @@ async def test_real_layer_vectors(dut):
     LOAD_CFG block and, per real output pixel, the exact (LOAD_W, MAC) stream
     — conv weights x SAR pixels plus bias-correction terms — and the golden
     model's expected int8 EMIT result. The same file later replays on the TT
-    FPGA breakout and the sky130 silicon via the demoboard SDK."""
+    FPGA breakout and the silicon via the demoboard SDK."""
     import json
 
     with open(_VECTORS) as f:
