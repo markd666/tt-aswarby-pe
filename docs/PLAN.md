@@ -195,6 +195,8 @@ TTSKY26c/d/e and TTGF26c–g all closed without a v2 submission. TTIHP27a (IHP S
 Retarget is config-only, RTL unchanged: workflows from `ttihp-verilog-template` @ 3b87b05
 (`tt-gds-action@ttihp27a`, `pdk: ihp-sg13cmos5l`), LibreLane 3 config keys, IHP cell
 models for GL sim, no power ports in `tb.v` (IHP netlists have none), cocotb 2.1.0.
-IHP tiles are ~202x155 um vs sky130 167x108 (~1.7x area), so try **1x2** first
-(v2 was 103% of a sky130 1x2); fall back to 2x2 if it overflows or misses timing.
+IHP tiles are ~202x155 um vs sky130 167x108 (~1.7x area), so 1x2 was tried first
+(v2 was 103% of a sky130 1x2). **Result: overflow.** Cell area 62,771 um^2 vs 60,109 um^2
+core, 118% placement utilization (CI run 52575139807): IHP cells take ~1.7x the sky130_hd
+area for this design, cancelling the bigger tile. Moved to **2x2**.
 cocotb RTL suite: 14/14 pass after the retarget.
