@@ -200,3 +200,9 @@ IHP tiles are ~202x155 um vs sky130 167x108 (~1.7x area), so 1x2 was tried first
 core, 118% placement utilization (CI run 52575139807): IHP cells take ~1.7x the sky130_hd
 area for this design, cancelling the bigger tile. Moved to **2x2**.
 cocotb RTL suite: 14/14 pass after the retarget.
+**2x2 harden (CI 52575735647):** all 4 gates green, util 59.2%, setup WS +10.15 ns slow corner.
+The netlist showed yosys had one-hot re-encoded `u_requant.state` (4 -> 11 bits) and `pass`
+(2 -> 3), i.e. illegal codes with no exit (an SEU lockup; seen in silicon on the GF26B CORDIC).
+**Fix (022ced9):** `(* fsm_encoding = "none" *)` on both. Re-harden (CI 52582747090): netlist
+now `state[0..3]`, `pass[0..1]`; all 4 gates green, util 58.9%, setup WS +8.91 ns slow /
++10.78 typ / +11.12 fast, hold clean.
