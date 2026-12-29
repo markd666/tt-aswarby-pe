@@ -70,8 +70,13 @@ module pe_requant (
                    PASS_P   = 2'd1,   // u * v      (no shift, raw product)
                    PASS_HS  = 2'd2;   // p * MHS    >> 15+nhs
 
-  reg [3:0] state;
-  reg [1:0] pass;
+  // fsm_encoding = "none": stop yosys re-encoding these as one-hot (it did on
+  // IHP: state 4 -> 11 bits, pass 2 -> 3). One-hot adds illegal codes that the
+  // logic never leaves, so an SEU or timing upset would lock the engine until
+  // reset. Kept binary, every code recovers: unused state codes 12-15 fall to
+  // S_IDLE via the case default, and pass is rewritten at the start of each EMIT.
+  (* fsm_encoding = "none" *) reg [3:0] state;
+  (* fsm_encoding = "none" *) reg [1:0] pass;
 
   // ---- engine registers -------------------------------------------------------
   reg signed [47:0] t_q;     // accumulator / working register
