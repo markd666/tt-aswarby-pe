@@ -1,7 +1,11 @@
 /*
  * pe_cfg - eleven config bytes, loaded in order by LOAD_CFG.
- * Byte layout: GoldenPe.cfg_bytes() in model/pe_golden.py. Any other command
- * returns the write pointer to byte 0.
+ * Byte layout: GoldenPe.cfg_bytes() in model/pe_golden.py.
+ *
+ * Every byte is a latch bank with its own write pulse, sent while the host still
+ * holds ui_in. Byte 2 bit 6 selects block mode. QMIN/QMAX (clamp) and Q3/Q6 (hard-swish)
+ * are never needed together, so they share storage: byte 2 carries the
+ * activation select and decides which pair is kept.
  *
  * Copyright (c) 2026 Mark Shilton
  * SPDX-License-Identifier: Apache-2.0
@@ -12,38 +16,38 @@
 module pe_cfg (
     input  wire        clk,
     input  wire        rst_n,
-    input  wire        en,
-    input  wire        is_cfg,
+    input  wire        on,
+    input  wire        w,
+    input  wire [3:0]  ptr,
     input  wire [7:0]  data,
-    output reg  [15:0] m0,
-    output reg  [4:0]  n,
-    output reg         act,
-    output reg  [7:0]  zp, qmin, qmax, q3, q6,
-    output reg  [15:0] mhs,
-    output reg  [4:0]  nhs
+    output wire [15:0] m0,
+    output wire [4:0]  n,
+    output wire        act,
+    output wire [7:0]  zp,
+    output wire [7:0]  lo,        // QMIN, or Q3 for hard-swish
+    output wire [7:0]  hi,        // QMAX, or Q6 for hard-swish
+    output wire [15:0] mhs,
+    output wire [4:0]  nhs,
+    output wire        blk
 );
-  reg [3:0] ptr;
-  always @(posedge clk or negedge rst_n)
-    if (!rst_n) begin
-      ptr <= 4'd0;
-      m0 <= 16'h4000; n <= 5'd0; act <= 1'b0; zp <= 8'd0;
-      qmin <= 8'h80; qmax <= 8'h7F; q3 <= 8'd0; q6 <= 8'd0;
-      mhs <= 16'h4000; nhs <= 5'd0;
-    end else if (en) begin
-      ptr <= (is_cfg && ptr != 4'd10) ? ptr + 4'd1 : 4'd0;
-      if (is_cfg)
-        case (ptr)
-          4'd0:  m0[7:0]   <= data;
-          4'd1:  m0[15:8]  <= data;
-          4'd2:  {act, n}  <= data[5:0];
-          4'd3:  zp        <= data;
-          4'd4:  qmin      <= data;
-          4'd5:  qmax      <= data;
-          4'd6:  q3        <= data;
-          4'd7:  q6        <= data;
-          4'd8:  mhs[7:0]  <= data;
-          4'd9:  mhs[15:8] <= data;
-          default: nhs     <= data[4:0];
-        endcase
-    end
+  wire [8:0] g;
+  pe_pulse g0 (.clk(clk), .on(on), .sel(w & ptr == 4'd0), .g(g[0]));
+  pe_pulse g1 (.clk(clk), .on(on), .sel(w & ptr == 4'd1), .g(g[1]));
+  pe_pulse g2 (.clk(clk), .on(on), .sel(w & ptr == 4'd2), .g(g[2]));
+  pe_pulse g3 (.clk(clk), .on(on), .sel(w & ptr == 4'd3), .g(g[3]));
+  pe_pulse g4 (.clk(clk), .on(on), .sel(w & ptr == {2'b01, act, 1'b0}), .g(g[4]));
+  pe_pulse g5 (.clk(clk), .on(on), .sel(w & ptr == {2'b01, act, 1'b1}), .g(g[5]));
+  pe_pulse g6 (.clk(clk), .on(on), .sel(w & ptr == 4'd8), .g(g[6]));
+  pe_pulse g7 (.clk(clk), .on(on), .sel(w & ptr == 4'd9), .g(g[7]));
+  pe_pulse g8 (.clk(clk), .on(on), .sel(w & ptr == 4'd10), .g(g[8]));
+
+  pe_latch #(8, 8'h00) l0 (.g(g[0]), .rst_n(rst_n), .d(data), .q(m0[7:0]));
+  pe_latch #(8, 8'h40) l1 (.g(g[1]), .rst_n(rst_n), .d(data), .q(m0[15:8]));
+  pe_latch #(7, 7'h00) l2 (.g(g[2]), .rst_n(rst_n), .d(data[6:0]), .q({blk, act, n}));
+  pe_latch #(8, 8'h00) l3 (.g(g[3]), .rst_n(rst_n), .d(data), .q(zp));
+  pe_latch #(8, 8'h80) l4 (.g(g[4]), .rst_n(rst_n), .d(data), .q(lo));
+  pe_latch #(8, 8'h7F) l5 (.g(g[5]), .rst_n(rst_n), .d(data), .q(hi));
+  pe_latch #(8, 8'h00) l6 (.g(g[6]), .rst_n(rst_n), .d(data), .q(mhs[7:0]));
+  pe_latch #(8, 8'h40) l7 (.g(g[7]), .rst_n(rst_n), .d(data), .q(mhs[15:8]));
+  pe_latch #(5, 5'h00) l8 (.g(g[8]), .rst_n(rst_n), .d(data[4:0]), .q(nhs));
 endmodule

@@ -27,11 +27,22 @@ one operation), 3-bit command on `uio[2:0]`:
 | 100 | LOAD_CFG — write config registers (auto-incrementing pointer) |
 | 101 | EMIT — requantize the accumulator to INT8 + apply activation |
 
+**Block mode** (config byte 2, bit 6) is a 2x2 kernel: two weights by two data bytes on
+four accumulators. LOAD_W, LOAD_W, MAC, MAC performs four MACs in four strobes instead of
+eight. LOAD_W fills weight 0 then 1; each MAC applies both weights to one data byte, and
+successive MACs alternate between the two data columns. EMIT returns (w0,x0), (w1,x0),
+(w0,x1), (w1,x1) in turn and then starts over; readback shows the accumulator the next EMIT
+will use. CLEAR zeroes all four and restarts the order; the weights stay. The overflow flag
+is shared. With the bit at 0 the chip behaves exactly as described above.
+
+Load all eleven config bytes before using the PE: storage is shared between the two
+activation kinds, and byte 2 decides which pair is kept.
+
 One 35-bit adder and one working register do all the arithmetic. A MAC takes 3
-clocks from strobe to `done`. EMIT multiplies one bit per clock, LSB first, while
+clocks from strobe to `done`, 4 in block mode. EMIT multiplies one bit per clock, LSB first, while
 the working register shifts right, so the scaling shift needs no extra hardware;
-a sticky bit supplies exact round-half-away-from-zero. EMIT takes 22 + n clocks for the
-clamp activations and at most 124 with Hard-Swish (2.5 us at 50 MHz).
+a sticky bit supplies exact round-half-away-from-zero. EMIT takes 21 + n clocks for the
+clamp activations and at most 123 with Hard-Swish (2.5 us at 50 MHz).
 
 **Handshake:** set `ui_in` and the command, raise STROBE, wait for DONE
 (`uio[6]`), then drop STROBE. STROBE is synchronised on chip and may be

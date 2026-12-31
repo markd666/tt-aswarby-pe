@@ -227,3 +227,42 @@ has one anyway; sync reset added gates to all 415), clock gating (needed to fit 
 `AREA 2` synthesis. Fixed on the way: strobe had no synchroniser, and done was a 20 ns pulse.
 Verification: 15 cocotb tests (13 at gate level), plus `test/test_deep.py` (24,000 random EMITs over
 4 seeds, all 65,536 weight x data products). TT precheck has not been run locally; CI does it.
+
+## Second optimisation round (branch `v2-compact2`, 2026-12-31)
+
+Same pins, commands and arithmetic, plus an optional 2x2 block mode (config byte 2, bit 6).
+Local LibreLane 3.1.0 harden with the committed config. Energy: gate-level VCD of 448 real
+SAR-layer MACs, typical corner, zero-glitch models, 100 MHz simulated clock. Simulated only.
+
+| | `v2-compact` | `v2-compact2` |
+|---|---|---|
+| Cell area (1x1 tile) | 25,184 um^2, 87.0% | 23,437 um^2, 81.0% |
+| Accumulators / weights | 1 / 1 | 4 / 2 |
+| Setup slack at 20 ns, slow corner | +8.00 ns | +2.40 ns |
+| Clocks strobe to done: MAC / EMIT clamp / EMIT hard-swish (n = nhs = 0) | 3 / 22 / 62 | 3 (block 4) / 21 / 61 |
+| Energy per MAC, single / block | 81 pJ / - | 48 / 35 pJ |
+| Time for the 448 MACs, single / block | 74.7 us / - | 79.3 / 44.7 us |
+| Idle power at 100 MHz | 0.287 mW | 0.040 mW |
+
+DRC / LVS / antenna 0, setup and hold met in all corners. What did it, in order of effect:
+
+- Latches instead of flops for storage (27 against 49 um^2 per bit), each bank written by one
+  NOR3 pulse in the second half of a clock in which its input is stable. `src/pe.sdc` tells
+  timing analysis that latch outputs are not used until the next clock, and nothing more.
+- One clock gate for everything but the strobe and reset synchronisers.
+- No clock-tree delay padding (`src/pe_pnr.sdc`): OpenROAD added about 20 delay buffers to
+  align the few always-on flops with the gated branch, burning over a quarter of the power.
+- Block mode: one multiplier and adder shared by four accumulators, half the strobes per MAC.
+- An ABC recipe from random search (`src/pe.abc`), deterministic passes only.
+  ABC proves the result equivalent to its input.
+
+Tried and rejected: bit-serial MAC without a multiplier (smaller, 61% more energy than
+`v2-compact`), two-step 8x4 multiplier (no smaller), Baugh-Wooley, multiplier operand isolation
+(no gain), latch pulses left out of the clock tree (hold violations, 23% more energy), zero
+skipping (4% of the weights and none of the pixels are zero), `&deepsyn` (0.2% smaller but
+time-limited, so not repeatable).
+
+Verification: 13 standard tests, both INT32 saturation sweeps, 4,000 random EMITs, all 65,536
+weight x data products, asynchronous strobe, and block mode against `GoldenPeBlock` in random
+command order. Gate level: standard and block tests with two cell-model sets, and the
+real-layer replay on Icarus 13 with IHP's own models. TT precheck has not been run; CI does it.

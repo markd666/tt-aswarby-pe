@@ -18,6 +18,13 @@
   "//": "Smallest netlist: the default (DELAY 4) costs about 25% more cell area here.",
   "SYNTH_STRATEGY": "AREA 2",
 
+  "//": "ABC recipe found by random search on this netlist: about 4% smaller than AREA 2 alone.",
+  "SYNTH_ABC_STRATEGY_SCRIPT": "dir::pe.abc",
+
+  "//": "Latch banks need one multicycle statement; see the files.",
+  "PNR_SDC_FILE": "dir::pe_pnr.sdc",
+  "SIGNOFF_SDC_FILE": "dir::pe.sdc",
+
   "//": "Clock-gate every enabled register of 6 bits or more. Saves area (no hold muxes) and most of the clock power.",
   "SYNTH_CLOCKGATE_POSEDGE_ICG": "sg13cmos5l_lgcp_1/GATE/CLK/GCLK",
   "SYNTH_CLOCKGATE_MIN_WIDTH": 6,
@@ -30,8 +37,10 @@
   "CLOCK_PERIOD": 20,
 
   "//": "Hold slack margin - Increase them in case you are getting hold violations.",
-  "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
-  "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.05,
+  "PL_RESIZER_HOLD_SLACK_MARGIN": 0.03,
+  "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.03,
+  "PL_RESIZER_SETUP_SLACK_MARGIN": 0,
+  "GRT_RESIZER_SETUP_SLACK_MARGIN": 0,
 
   "//": "RUN_LINTER, LINTER_INCLUDE_PDK_MODELS - Disabling the linter is not recommended!",
   "RUN_LINTER": 1,

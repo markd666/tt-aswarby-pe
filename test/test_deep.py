@@ -1,22 +1,22 @@
-# SPDX-License-Identifier: Apache-2.0
 """Heavy randomised comparison against GoldenPe: corner-biased configs, full-range
-accumulator values, exact rounding ties, every weight x data pair.
-
-RTL only (it writes the accumulator directly) and minutes long, so CI does not run it:
-    DEEP_SEED=1 DEEP_N=4000 make COCOTB_TEST_MODULES=test_deep
-"""
-import os
-import random
-
+accumulator values (poked), exact rounding ties, asynchronous strobe, held done."""
+import os, random, sys
 import cocotb
-from cocotb.triggers import ClockCycles
-
-from test import (
-    CMD_CLEAR, CMD_EMIT, CMD_LOADW, CMD_MAC, CMD_NOP, INT32_MAX, INT32_MIN,
-    GoldenPe, load_cfg, op, ovf_flag, read_acc, read_result, reset,
-)
+from cocotb.triggers import ClockCycles, ReadOnly, Timer, RisingEdge
+from test import *
 
 N = int(os.environ.get("DEEP_N", "4000"))
+
+def acc_h(dut):
+    """Poke handle: latch storage in v3 variants, plain register before."""
+    u = dut.user_project
+    for path in ("l_acc.s", "ga[0].l_acc.s"):
+        try:
+            h = u
+            for p in path.replace("[", ".[").split("."): h = h[int(p[1:-1])] if p[0] == "[" else getattr(h, p)
+            return h
+        except (AttributeError, IndexError): pass
+    return u.acc
 
 def pick_acc(r, g):
     k = r.randint(0, 3)
@@ -39,7 +39,7 @@ def randomise(r, g):
 async def deep_emit(dut):
     await reset(dut)
     r = random.Random(int(os.environ.get("DEEP_SEED", "1")))
-    acc = dut.user_project.acc
+    acc = acc_h(dut)
     act = [0, 0]
     for k in range(N):
         g = GoldenPe(); randomise(r, g); g.acc = pick_acc(r, g)
@@ -58,8 +58,8 @@ async def deep_emit(dut):
 async def deep_mac_exhaustive(dut):
     """Every weight x data pair, on random accumulator bases incl. near the rails."""
     await reset(dut)
-    r = random.Random(3); acc = dut.user_project.acc
-    for w in range(-128, 128, int(os.environ.get("W_STEP", "1"))):
+    r = random.Random(3); acc = acc_h(dut)
+    for w in range(-128 + int(os.environ.get("W_BASE", "0")), 128, int(os.environ.get("W_STEP", "1"))):
         g = GoldenPe(); await op(dut, CMD_CLEAR); g.load_w(w); await op(dut, CMD_LOADW, w)
         for a in range(-128, 128):
             if a % 16 == 0:
@@ -69,3 +69,25 @@ async def deep_mac_exhaustive(dut):
             await op(dut, CMD_MAC, a); g.mac(a)
             got = int(acc.value); got -= (got >> 31) << 32
             assert got == g.acc and ovf_flag(dut) == g.ovf, (w, a, got, g.acc)
+
+@cocotb.test()
+async def async_strobe(dut):
+    """Strobe edges at arbitrary phase, host waits on the held done level."""
+    await reset(dut)
+    r = random.Random(5); g = GoldenPe(); randomise(r, g); g.act = 1
+    async def cmd(c, d=0):
+        dut.ui_in.value = d & 255; dut.uio_in.value = uio_inputs(cmd=c)
+        await Timer(r.randint(1, 23), "ns")
+        dut.uio_in.value = uio_inputs(cmd=c, strobe=1)
+        while not done_flag(dut): await Timer(r.randint(1, 40), "ns")
+        await Timer(r.randint(1, 200), "ns"); assert done_flag(dut)      # held
+        dut.uio_in.value = uio_inputs(cmd=c)
+        while done_flag(dut): await Timer(r.randint(1, 23), "ns")
+    for _ in range(100):
+        randomise(r, g); g.clear(); await cmd(CMD_NOP)
+        for b in g.cfg_bytes(): await cmd(CMD_LOAD_CFG, b)
+        await cmd(CMD_CLEAR)
+        for _ in range(r.randint(1, 12)):
+            w, a = r.randint(-128, 127), r.randint(-128, 127)
+            await cmd(CMD_LOADW, w); await cmd(CMD_MAC, a); g.load_w(w); g.mac(a)
+        await cmd(CMD_EMIT); assert await read_result(dut) == g.emit()

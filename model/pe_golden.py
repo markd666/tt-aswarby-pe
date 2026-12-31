@@ -18,7 +18,7 @@ final clamp are |r| <~ 128, where that relative error is an absolute error of
 ~0.002 LSB.  Q31 buys nothing once the output domain is int8.
 
 Config register file (LOAD_CFG auto-increment order — shared with RTL):
-    0: M0[7:0]      1: M0[15:8]     2: act_sel<<5 | n[4:0]
+    0: M0[7:0]      1: M0[15:8]     2: blk<<6 | act_sel<<5 | n[4:0]
     3: ZP           4: QMIN         5: QMAX
     6: Q3 (u8)      7: Q6 (u8)      8: MHS[7:0]
     9: MHS[15:8]   10: NHS[4:0]
@@ -150,3 +150,62 @@ class GoldenPe:
         p = u * v                             # int17
         y = rdiv_pot(p * self.mhs, 15 + self.nhs) + self.zp
         return clamp(y, -128, 127)
+
+
+class GoldenPeBlock:
+    """Block mode (config byte 2, bit 6): a 2x2 kernel, two weights by two data
+    bytes, on four accumulators. Built from GoldenPe, whose arithmetic it shares.
+
+    `row` picks the weight, `col` the data byte; lane = 2 * col + row.
+      load_w  writes weight[row], then row toggles
+      mac     adds weight[0] * a and weight[1] * a to lanes (col, 0) and (col, 1),
+              then col toggles
+      emit    outputs lane (col, row), then steps lane 0, 1, 2, 3, 0, ...
+      clear   zeroes all four accumulators, the shared overflow flag, row and col
+    So LOADW, LOADW, MAC, MAC does four MACs in four strobes.
+    """
+
+    def __init__(self, cfg=None):
+        self.lanes = [GoldenPe() for _ in range(4)]
+        for lane in self.lanes:
+            if cfg is not None:
+                lane.__dict__.update(cfg.__dict__)
+            lane.clear()
+        self.w = [0, 0]
+        self.row = self.col = 0
+
+    @property
+    def ovf(self):
+        return int(any(lane.ovf for lane in self.lanes))
+
+    @property
+    def acc(self):
+        """The accumulator on the readback port."""
+        return self.lanes[2 * self.col + self.row].acc
+
+    def load_w(self, data_s8):
+        self.w[self.row] = data_s8
+        self.row ^= 1
+
+    def mac(self, data_s8):
+        for k in (0, 1):
+            lane = self.lanes[2 * self.col + k]
+            lane.load_w(self.w[k])
+            lane.mac(data_s8)
+        self.col ^= 1
+
+    def clear(self):
+        for lane in self.lanes:
+            lane.clear()
+        self.row = self.col = 0
+
+    def cfg_bytes(self):
+        b = self.lanes[0].cfg_bytes()
+        b[2] |= 1 << 6
+        return b
+
+    def emit(self):
+        out = self.lanes[2 * self.col + self.row].emit()
+        self.col ^= self.row
+        self.row ^= 1
+        return out

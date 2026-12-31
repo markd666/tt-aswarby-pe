@@ -16,6 +16,15 @@
  * Hard-swish works on |u| and maps back through one's complement:
  * clamp8(zp - y) == ~clamp8(~zp + y).
  *
+ * Block mode (config byte 2, bit 6) is a 2x2 kernel: two weights by two data
+ * bytes on four accumulators, so LOADW, LOADW, MAC, MAC does four MACs in four
+ * strobes. Rows are weights, columns are data bytes, and a pointer {col, row}
+ * steps by itself; each MAC command runs both weights, one per clock.
+ *
+ * Weights, accumulators, configuration and q are latches (pe_cells.v). A bank is
+ * written in the second half of a clock in which its input is stable and nothing
+ * uses its output. src/pe.sdc states exactly that, no more.
+ *
  * The arithmetic contract is model/pe_golden.py; RTL follows it, never the
  * other way round.
  *
@@ -61,130 +70,175 @@ module tt_um_aswarby_pe (
     else        {rn, rn_meta} <= {rn_meta, 1'b1};
 
   // ---- handshake: two-flop synchroniser, then a rising-edge detector ---------
-  reg [2:0] stb;
+  wire gck;
+  // Only the synchroniser runs all the time; stb_d moves with the gated clock,
+  // which is on whenever stb[1] and stb_d differ and nothing else is running.
+  reg [1:0] stb;
+  reg       stb_d;
   always @(posedge clk or negedge rn)
-    if (!rn) stb <= 3'b000;
-    else     stb <= {stb[1:0], uio_in[3]};
+    if (!rn) stb <= 2'b00;
+    else     stb <= {stb[0], uio_in[3]};
+  always @(posedge gck or negedge rn)
+    if (!rn) stb_d <= 1'b0;
+    else     stb_d <= stb[1];
 
   // All eight codes are legal states, so the sequencer cannot lock up.
   localparam [2:0] IDLE = 3'd0,
-                   ACC  = 3'd1,   // acc = sat(acc + t)
+                   WB   = 3'd1,   // latches close, then done
                    REQ  = 3'd2,   // t = (acc * M0 >> 15+n) + ZP
-                   SATQ = 3'd3,   // q = clamp8(t)
-                   ACT  = 3'd4,   // clamp q and finish, or set up hard-swish
-                   MUL  = 3'd5,   // t = |u| * v
-                   HSW  = 3'd6,   // t = (t * MHS >> 15+NHS) + ZP
-                   SATY = 3'd7;   // q = clamp8(t)
+                   ACT  = 3'd3,   // q = clamp8(t) ; clamp and finish, or t = v
+                   MUL  = 3'd4,   // t = |u| * v
+                   HSW  = 3'd5,   // t = (t * MHS >> 15+NHS) + ZP
+                   SATY = 3'd6,   // t = clamp8(t)
+                   MAC2 = 3'd7;   // block mode: second weight, same data
   (* fsm_encoding = "none" *) reg [2:0] state;
 
-  wire start = stb[1] & ~stb[2] & (state == IDLE);
+  wire start = stb[1] & ~stb_d & (state == IDLE);
+
+  // ---- clock gate: between commands only the synchroniser is clocked ----------
+  pe_icg i_top (.clk(clk), .en(start | (state != IDLE) | (done & ~stb[1])), .gclk(gck));
 
   // ---- configuration ---------------------------------------------------------
   wire [15:0] m0, mhs;
   wire [4:0]  n, nhs;
-  wire        act;
-  wire [7:0]  zp, qmin, qmax, q3, q6;
+  wire        act, blk;
+  wire [7:0]  zp, lim_lo, lim_hi;
 
   pe_cfg u_cfg (
-      .clk(clk), .rst_n(rn),
-      .en(start), .is_cfg(cmd == CMD_CFG), .data(ui_in),
-      .m0(m0), .n(n), .act(act), .zp(zp), .qmin(qmin), .qmax(qmax),
-      .q3(q3), .q6(q6), .mhs(mhs), .nhs(nhs)
+      .clk(gck), .rst_n(rn),
+      .on(state == WB), .w(cmd == CMD_CFG), .ptr(cnt[3:0]), .data(ui_in),
+      .m0(m0), .n(n), .act(act), .zp(zp), .lo(lim_lo), .hi(lim_hi),
+      .mhs(mhs), .nhs(nhs), .blk(blk)
   );
 
   // ---- registers -------------------------------------------------------------
-  reg signed [7:0]  weight;
-  reg signed [31:0] acc;
+  wire [15:0]  w2;             // two weights
+  wire [127:0] a4;             // four accumulators, {column, row}
+  reg          row, col;       // block-mode pointer, 0 otherwise
   reg signed [33:0] t;         // working register, one fraction bit
   reg               sticky;    // OR of every bit shifted out below t[0]
   reg        [5:0]  cnt;
-  reg signed [7:0]  q;         // linear point, then |u|, then the EMIT result
-  reg               neg;       // hard-swish: u was negative
-  reg               en, fin;   // step controls for the next clock
+  wire signed [7:0] q;         // linear point
   reg               ovf, done, show;
 
   // ---- step control ----------------------------------------------------------
   // A scaling pass multiplies for 16 steps, shifts, and ends by adding the zero
-  // point. `en` (use this multiplier bit) and `fin` (final step) are registered,
-  // so cnt runs one step ahead of the datapath and never sits in the adder path.
-  // REQ spends its first step adding nothing to t = 0. HSW is prepared from
-  // cnt = -14: 16 multiply steps, then 14+NHS shifts; MUL is the 8 steps before.
+  // point: `en` uses this multiplier bit, `fin` is the final step. REQ counts from
+  // 0. HSW counts from -14: 16 multiply steps, then 14+NHS shifts; MUL is the 8
+  // steps before that.
   wire [4:0] sh   = (state == HSW) ? nhs : n;
-  wire       last = (cnt == {sh[4], ~sh[4], sh[3:0]});
+  wire       fin  = (cnt == {sh[4], ~sh[4], sh[3:0]});
   wire       hmul = (cnt[5:4] == 2'b11) | (cnt[5:1] == 5'd0);
+  wire       en   = (state == REQ) ? (cnt[5:4] == 2'b00) & m0[cnt[3:0]] : hmul;
 
-  // ---- hard-swish operands: u = q - ZP, v = clamp(u + Q3, 0, Q6) -------------
-  wire signed [8:0] u = q - $signed(zp);
-  wire signed [9:0] x = u + $signed({2'b00, q3});
-  wire        [7:0] v = x[9] ? 8'd0 : (x[8:0] > {1'b0, q6}) ? q6 : x[7:0];
+  // ---- activation: one adder, one comparator, one mux for both kinds ---------
+  //   clamp       lo = QMIN, hi = QMAX : r = clamp(q, lo, hi)
+  //   hard-swish  lo = Q3,   hi = Q6   : u = q - ZP, r = clamp(u + Q3, 0, Q6)
+
+  wire signed [8:0] u   = q + $signed({9{act}} & ~{zp[7], zp}) + $signed({8'd0, act});
+  wire              neg = u[8];
+  wire        [7:0] mag = u[7:0] ^ {8{neg}};           // |u|, less 1 if negative
+  wire signed [9:0] x   = u + (act ? $signed({2'b00, lim_lo}) : ~$signed({{2{lim_lo[7]}}, lim_lo})) + $signed({9'd0, ~act});
+  wire signed [9:0] w   = act ? x : {{2{q[7]}}, q};
+  wire              low = x[9];
+  wire              hig = w > $signed({{2{~act & lim_hi[7]}}, lim_hi});
+  wire        [7:0] r   = low ? (act ? 8'd0 : lim_lo) : hig ? lim_hi : w[7:0];
+
+  // ---- multiplier and lane select ----------------------------------------------
+  wire               r_a    = (mac & blk) ? (state == MAC2) : row;
+  wire signed [7:0]  weight = (state == MAC2) ? w2[15:8] : w2[7:0];
+  wire signed [31:0] acc    = a4[32*{col, r_a} +: 32];
+  wire signed [15:0] prod   = weight * $signed(ui_in);
+  wire mac  = (start & (cmd == CMD_MAC)) | (state == MAC2);
+  wire t_on = (state == REQ) | (state == MUL) | (state == HSW);
 
   // ---- the adder -------------------------------------------------------------
   wire signed [34:0] acc_b = {acc[31], acc, 2'b00};
-  wire signed [34:0] zp_b  = {{26{zp[7] ^ neg}}, zp ^ {8{neg}}, ~t[33] | sticky};   // + the rounding half
+  wire signed [34:0] zp_b  = {{26{zp[7] ^ inv}}, zp ^ {8{inv}}, ~t[33] | sticky};   // + the rounding half
+  wire inv = (state == HSW) & neg;
   reg  signed [34:0] b;
   always @* begin
     case (state)
       REQ:     b = fin ? zp_b : en ? acc_b : 35'd0;
-      MUL:     b = t[0] ? {19'd0, q, 8'd0} : 35'd0;
+      ACT:     b = {18'd0, r & {8{act & neg}}, r, 1'b0};    // the missing 1 * v if u < 0
+      MUL:     b = t[0] ? {19'd0, mag, 8'd0} : 35'd0;
       HSW:     b = fin ? zp_b : (en & t[0]) ? {3'd0, mhs, 16'd0} : 35'd0;
-      default: b = acc_b;
+      SATY:    b = {26'd0, t8 ^ {8{neg}}, 1'b0};
+      default: b = mac ? acc_b : 35'd0;
     endcase
   end
-  // Carry-select: both upper halves are formed while the lower one ripples.
-  wire [34:0] tx = {t[33], t};
-  wire [17:0] lo = tx[16:0] + b[16:0];
-  wire [17:0] h0 = tx[34:17] + b[34:17];
-  wire [17:0] h1 = tx[34:17] + b[34:17] + 18'd1;
-  wire signed [34:0] s = {lo[17] ? h1 : h0, lo[16:0]};
-
+  wire [34:0] tx = mac ? {{17{prod[15]}}, prod, 2'b00} : t_on ? {t[33], t} : 35'd0;
+  wire [35:0] c;
+  assign c[0] = 1'b0;
+  wire signed [34:0] s;
+  genvar gi;
+  generate for (gi = 0; gi < 35; gi = gi + 1) begin : fa
+    wire p = tx[gi] ^ b[gi];
+    assign s[gi]   = p ^ c[gi];
+    assign c[gi+1] = p ? c[gi] : b[gi];
+  end endgenerate
   wire       ovf_acc = s[34] ^ s[33];
   wire       ovf_q   = (t[33:7] != {27{t[33]}});
-  wire [7:0] t8      = (ovf_q ? {t[33], {7{~t[33]}}} : t[7:0]) ^ {8{neg}};
+  wire [7:0] t8      = (ovf_q ? {t[33], {7{~t[33]}}} : t[7:0]);
 
-  wire signed [15:0] prod = weight * $signed(ui_in);
+  // An EMIT steps the pointer when its result is ready.
+  wire adv = blk & ((state == ACT & cnt[0] & ~act) | (state == SATY));
 
-  always @(posedge clk or negedge rn)
+  // ---- latch banks -----------------------------------------------------------
+  wire g_q;
+  // t holds the sum of the previous clock: in WB the last (or only) one, in MAC2
+  // the first. row and col still point at the lane being written.
+  wire [1:0] g_w;
+  wire [3:0] g_acc;
+  pe_pulse i_q   (.clk(gck), .on(state == ACT), .sel(~cnt[0]), .g(g_q));
+  pe_latch #(8)  l_q   (.g(g_q), .rst_n(rn), .d(t8), .q(q));
+  wire [31:0] sat = (t[33] ^ t[32]) ? {t[33], {31{~t[33]}}} : t[32:1];
+  genvar i;
+  generate
+    for (i = 0; i < 2; i = i + 1) begin : gw
+      pe_pulse i_w (.clk(gck), .on(state == WB), .sel((cmd == CMD_LOADW) & (row == i)), .g(g_w[i]));
+      pe_latch #(8) l_w (.g(g_w[i]), .rst_n(rn), .d(ui_in), .q(w2[8*i +: 8]));
+    end
+    for (i = 0; i < 4; i = i + 1) begin : ga
+      pe_pulse i_a (.clk(gck), .on(state == WB | state == MAC2), .sel(~cmd[2] & cmd[1] & (cmd[0] | {col, blk & (state == WB)} == i)), .g(g_acc[i]));
+      pe_latch #(32) l_acc (.g(g_acc[i]), .rst_n(rn), .d(sat), .q(a4[32*i +: 32]));
+    end
+  endgenerate
+
+  always @(posedge gck or negedge rn)
     if (!rn) begin
       state  <= IDLE;
-      weight <= 8'd0;
-      acc    <= 32'd0;
       t      <= 34'd0;
       sticky <= 1'b0;
       cnt    <= 6'd0;
-      q      <= 8'd0;
-      neg    <= 1'b0;
-      en     <= 1'b0;
-      fin    <= 1'b0;
       ovf    <= 1'b0;
       done   <= 1'b0;
       show   <= 1'b0;
+      row    <= 1'b0;
+      col    <= 1'b0;
     end else begin
       done <= done & stb[1];
+      if (start & (cmd == CMD_CLEAR | ~blk)) begin
+        row <= 1'b0;
+        col <= 1'b0;
+      end else begin
+        if ((blk & (state == WB) & (cmd == CMD_LOADW)) | adv) row <= ~row;
+        if ((blk & (state == WB) & (cmd == CMD_MAC)) | (adv & row)) col <= ~col;
+      end
 
       case (state)
         IDLE: if (start) begin
-          t      <= (cmd == CMD_MAC) ? {{16{prod[15]}}, prod, 2'b00} : 34'd0;
+          t      <= s[34:1];                           // acc + product, or 0
           sticky <= 1'b0;
-          cnt    <= 6'd0;
-          neg    <= 1'b0;
-          en     <= 1'b0;
-          fin    <= 1'b0;
+          if (cmd != CMD_CFG) cnt <= 6'd0;
           show   <= 1'b0;
-          case (cmd)
-            CMD_MAC:  state <= ACC;
-            CMD_EMIT: state <= REQ;
-            default:  done  <= 1'b1;
-          endcase
-          if (cmd == CMD_LOADW) weight <= ui_in;
-          if (cmd == CMD_CLEAR) begin
-            acc <= 32'd0;
-            ovf <= 1'b0;
-          end
+          state  <= (cmd == CMD_EMIT) ? REQ : (mac & blk) ? MAC2 : WB;
+          if (mac)              ovf <= ovf | ovf_acc;
+          if (cmd == CMD_CLEAR) ovf <= 1'b0;
         end
 
-        ACC: begin
-          acc   <= ovf_acc ? {s[34], {31{~s[34]}}} : s[33:2];
-          ovf   <= ovf | ovf_acc;
+        WB: begin
+          if (cmd == CMD_CFG) cnt <= (cnt[3:0] == 4'd10) ? 6'd0 : cnt + 6'd1;
           done  <= 1'b1;
           state <= IDLE;
         end
@@ -193,58 +247,56 @@ module tt_um_aswarby_pe (
           t      <= s[34:1];
           sticky <= sticky | s[0];
           cnt    <= cnt + 6'd1;
-          en     <= (cnt[5:4] == 2'b00) & m0[cnt[3:0]];
-          fin    <= last;
-          if (fin) state <= SATQ;
+          if (fin) begin
+            state <= ACT;
+            cnt   <= 6'd0;
+          end
         end
 
-        SATQ: begin
-          q     <= t8;
-          state <= ACT;
-        end
-
-        ACT: if (act) begin
-          neg   <= u[8];
-          q     <= u[7:0] ^ {8{u[8]}};                 // |u|, less 1 if negative
-          t     <= {18'd0, v & {8{u[8]}}, v};          // the missing 1 * v
-          cnt   <= 6'd43;
-          state <= MUL;
-        end else begin
-          q     <= (q < $signed(qmin)) ? qmin : (q > $signed(qmax)) ? qmax : q;
-          show  <= 1'b1;
-          done  <= 1'b1;
-          state <= IDLE;
+        ACT: if (!cnt[0]) cnt <= 6'd1;                 // the q latch is open
+        else begin
+          t   <= s[34:1];
+          cnt <= act ? 6'd42 : 6'd0;
+          if (act) state <= MUL;
+          else begin
+            show  <= 1'b1;
+            done  <= 1'b1;
+            state <= IDLE;
+          end
         end
 
         MUL: begin
           t   <= s[34:1];
           cnt <= cnt + 6'd1;
-          en  <= hmul;
-          if (cnt[4] & cnt[1]) state <= HSW;           // cnt == 50
+          if (cnt[4] & cnt[0]) state <= HSW;           // cnt == 49
         end
 
         HSW: begin
           t   <= s[34:1];
           cnt <= cnt + 6'd1;
-          en  <= hmul;
-          fin <= last;
           if (fin) state <= SATY;
         end
 
         SATY: begin
-          q     <= t8;
+          t     <= s[34:1];
+          cnt   <= 6'd0;
           show  <= 1'b1;
           done  <= 1'b1;
           state <= IDLE;
+        end
+        MAC2: begin
+          t     <= s[34:1];
+          ovf   <= ovf | ovf_acc;
+          state <= WB;
         end
       endcase
     end
 
   // ---- pins ------------------------------------------------------------------
-  assign uo_out  = show ? q : acc[8*rd_sel +: 8];
-  assign uio_out = {ovf, done, 6'd0};
+  assign uo_out  = show ? t[7:0] : acc[8*rd_sel +: 8];
+  assign uio_out = {ovf, done, {6{rn}}};    // the low six are inputs; rn saves tie cells
   assign uio_oe  = 8'b1100_0000;
 
-  wire _unused = &{ena, uio_in[7:6], 1'b0};
+  wire _unused = &{ena, uio_in[7:6], c[35], 1'b0};
 
 endmodule

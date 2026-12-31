@@ -1,0 +1,107 @@
+amap -m -Q 0.5 -F 20 -A 20 -C 5000
+strash
+amap -m -Q 0.2 -F 20 -A 10 -C 1000
+strash
+amap -m -Q 0.0 -F 40 -A 40 -C 10000
+strash
+dch
+amap -m -Q 0.05 -F 40 -A 10 -C 1000
+balance
+resub -K 6
+drw -l
+resub -K 6 -N 2
+drf -l
+resub -K 8
+balance
+drw -l
+resub -K 8 -N 2
+resub -K 10
+drw -l -z
+resub -K 10 -N 2
+balance
+resub -K 12
+drf -l -z
+resub -K 12 -N 2
+drw -l -z
+balance
+dch
+fraig_store
+balance
+fraig_store
+balance
+drw -l
+drf -l
+balance
+drw -l
+drw -l -z
+balance
+drf -l -z
+drw -l -z
+balance
+fraig_store
+balance
+drw -l
+drf -l
+balance
+drw -l
+drw -l -z
+balance
+drf -l -z
+drw -l -z
+balance
+fraig_store
+balance
+drw -l
+drf -l
+balance
+drw -l
+drw -l -z
+balance
+drf -l -z
+drw -l -z
+balance
+fraig_store
+fraig_restore
+amap -m -Q 0.1 -F 20 -A 10 -C 10000
+strash
+amap -m -Q 0.05 -F 10 -A 20 -C 10000
+strash
+&get -n
+&st
+&put
+orchestrate -N 3
+balance
+&get -n
+&st
+&put
+rewrite -z
+resub -K 6 -N 2
+drw -l
+amap -m -Q 0.0 -F 40 -A 20 -C 1000
+balance
+resub -K 6
+drw -l
+resub -K 6 -N 2
+drf -l
+resub -K 8
+balance
+drw -l
+resub -K 8 -N 2
+resub -K 10
+drw -l -z
+resub -K 10 -N 2
+balance
+resub -K 12
+drf -l -z
+resub -K 12 -N 2
+drw -l -z
+balance
+strash
+dch
+amap -m -Q 0.2 -F 40 -A 10 -C 5000
+strash
+strash
+dch
+amap -m -Q 0.05 -F 40 -A 40 -C 10000
+stime -p
+print_stats -m
