@@ -17,7 +17,7 @@ import sys
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles
+from cocotb.triggers import ClockCycles, Timer
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "model"))
 from pe_golden import (  # noqa: E402
@@ -81,9 +81,8 @@ async def op(dut, cmd, data=0):
     dut.uio_in.value = uio_inputs(cmd=cmd, strobe=0)
     await ClockCycles(dut.clk, 1)
     dut.uio_in.value = uio_inputs(cmd=cmd, strobe=1)
-    # Wait for the done pulse; bounded so a hang fails loudly. Quick ops
-    # complete in 6 cycles; EMIT runs the sequential engine (worst ~160
-    # cycles for hard-swish with maximum shift counts).
+    # Wait for done; bounded so a hang fails loudly. EMIT is the longest
+    # command (up to 124 cycles for hard-swish with maximum shift counts).
     seen_done = False
     for _ in range(220):
         await ClockCycles(dut.clk, 1)
@@ -431,3 +430,45 @@ async def test_negative_saturation(dut):
     assert gold.acc == INT32_MIN
     assert await read_acc(dut) == INT32_MIN
     assert ovf_flag(dut) == 1
+
+
+@cocotb.test()
+async def test_async_strobe_and_held_done(dut):
+    """Strobe edges at any phase of clk; done is a level the host can poll slowly."""
+    await reset(dut)
+    r = random.Random(5)
+
+    async def cmd(c, d=0):
+        dut.ui_in.value = s8_bits(d)
+        dut.uio_in.value = uio_inputs(cmd=c)
+        await Timer(r.randint(1, 23), "ns")
+        dut.uio_in.value = uio_inputs(cmd=c, strobe=1)
+        for _ in range(3000):
+            await Timer(r.randint(1, 40), "ns")
+            if done_flag(dut):
+                break
+        await Timer(r.randint(1, 200), "ns")
+        assert done_flag(dut), "done must hold until strobe falls"
+        dut.uio_in.value = uio_inputs(cmd=c)
+        await Timer(50, "ns")
+        assert not done_flag(dut)
+
+    for _ in range(40):
+        g = GoldenPe()
+        g.m0, g.n = r.randint(16384, 32767), r.randint(0, 8)
+        g.zp, g.act = r.randint(-128, 127), r.randint(0, 1)
+        g.q3 = r.randint(1, 127)
+        g.q6 = 2 * g.q3
+        g.mhs, g.nhs = r.randint(0, 65535), r.randint(0, 6)
+        await cmd(CMD_NOP)
+        for b in g.cfg_bytes():
+            await cmd(CMD_LOAD_CFG, b)
+        await cmd(CMD_CLEAR)
+        for _ in range(r.randint(1, 12)):
+            w, a = r.randint(-128, 127), r.randint(-128, 127)
+            await cmd(CMD_LOADW, w)
+            g.load_w(w)
+            await cmd(CMD_MAC, a)
+            g.mac(a)
+        await cmd(CMD_EMIT)
+        assert await read_result(dut) == g.emit()

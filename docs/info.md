@@ -27,15 +27,18 @@ one operation), 3-bit command on `uio[2:0]`:
 | 100 | LOAD_CFG — write config registers (auto-incrementing pointer) |
 | 101 | EMIT — requantize the accumulator to INT8 + apply activation |
 
-The MAC multiply is split into nibble half-products over a 4-stage pipeline
-(carried over from the GF180 design, where a single-cycle 8×8 multiply could
-not close timing). EMIT runs a fully sequential engine — one 48-bit adder
-performs the shift-add multiplies, rounding and negation over up to ~160
-cycles (~3 µs at 50 MHz), which is what lets the whole PE plus Hard-Swish fit
-the tile budget. `done` (`uio[6]`) pulses when each operation commits
-(fixed 6 cycles for quick ops, completion-based for EMIT).
-`uio[7]` is a sticky saturation flag. The accumulator is readable
-byte-by-byte via `uio[5:4]` for debug.
+One 35-bit adder and one working register do all the arithmetic. A MAC takes 3
+clocks from strobe to `done`. EMIT multiplies one bit per clock, LSB first, while
+the working register shifts right, so the scaling shift needs no extra hardware;
+a sticky bit supplies exact round-half-away-from-zero. EMIT takes 22 + n clocks for the
+clamp activations and at most 124 with Hard-Swish (2.5 us at 50 MHz).
+
+**Handshake:** set `ui_in` and the command, raise STROBE, wait for DONE
+(`uio[6]`), then drop STROBE. STROBE is synchronised on chip and may be
+asynchronous to `clk`. DONE stays high until STROBE falls, so a slow host cannot
+miss it. After EMIT the result stays on `uo_out` until the next command.
+`uio[7]` is a sticky saturation flag. The accumulator is readable byte-by-byte via
+`uio[5:4]`.
 
 The arithmetic contract is frozen in `model/pe_golden.py` (pure-Python golden
 model, the single source of truth for both the cocotb testbench and the

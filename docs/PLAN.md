@@ -206,3 +206,24 @@ The netlist showed yosys had one-hot re-encoded `u_requant.state` (4 -> 11 bits)
 **Fix (022ced9):** `(* fsm_encoding = "none" *)` on both. Re-harden (CI 52582747090): netlist
 now `state[0..3]`, `pass[0..1]`; all 4 gates green, util 58.9%, setup WS +8.91 ns slow /
 +10.78 typ / +11.12 fast, hold clean.
+
+## Compact redesign (branch `v2-compact`, 2026-12-31)
+
+Same pins, commands and arithmetic; new datapath with one 35-bit adder and one working
+register. Local LibreLane 3.1.0 harden, both designs through the same flow:
+
+| | 2x2 (`ttihp27a`) | compact |
+|---|---|---|
+| Tiles | 2x2 | **1x1** (87.0% util) |
+| Cell area | 74,583 um^2 | 25,184 um^2 |
+| Flops | 415 | 190 |
+| Setup slack at 20 ns, slow corner | +8.91 ns (~90 MHz) | +8.00 ns (~83 MHz) |
+| Clocks strobe to done: MAC / EMIT clamp / EMIT hard-swish (n = nhs = 0) | 7 / 38 / 92 | 3 / 22 / 62 |
+| Energy, real SAR layer test (gate-level VCD, typ, zero-glitch) | 386 nJ | 37 nJ |
+
+Both: DRC / LVS / antenna 0, hold met. What did it: right-shift serial multiply using `acc` in
+place (no 48-bit copies), sticky-bit rounding (no negate passes), async reset (every IHP flop
+has one anyway; sync reset added gates to all 415), clock gating (needed to fit 1x1),
+`AREA 2` synthesis. Fixed on the way: strobe had no synchroniser, and done was a 20 ns pulse.
+Verification: 15 cocotb tests (13 at gate level), plus `test/test_deep.py` (24,000 random EMITs over
+4 seeds, all 65,536 weight x data products). TT precheck has not been run locally; CI does it.
