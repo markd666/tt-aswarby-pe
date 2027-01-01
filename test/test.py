@@ -75,7 +75,7 @@ async def reset(dut):
     await ClockCycles(dut.clk, 2)
 
 
-async def op(dut, cmd, data=0):
+async def op(dut, cmd, data=0, limit=220):
     """Present cmd+data, pulse strobe once, wait for the done flag, re-arm."""
     dut.ui_in.value = s8_bits(data)
     dut.uio_in.value = uio_inputs(cmd=cmd, strobe=0)
@@ -84,7 +84,7 @@ async def op(dut, cmd, data=0):
     # Wait for done; bounded so a hang fails loudly. EMIT is the longest
     # command (up to 124 cycles for hard-swish with maximum shift counts).
     seen_done = False
-    for _ in range(220):
+    for _ in range(limit):
         await ClockCycles(dut.clk, 1)
         if done_flag(dut):
             seen_done = True

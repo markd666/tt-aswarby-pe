@@ -209,3 +209,17 @@ class GoldenPeBlock:
         self.col ^= self.row
         self.row ^= 1
         return out
+
+    def gemit(self, thr_s8):
+        """Gated EMIT: first result >= threshold, or the last lane's. -> (result, hit)"""
+        while True:
+            end = self.row & self.col
+            out = self.emit()
+            if out >= thr_s8 or end:
+                return out, int(out >= thr_s8)
+
+    def run(self, key_s8):
+        """One pass of RUN: a MAC whose data byte is the key XOR the low byte of
+        row 0 in the other column."""
+        x = (key_s8 ^ self.lanes[2 * (self.col ^ 1)].acc) & 0xFF
+        self.mac((x ^ 128) - 128)

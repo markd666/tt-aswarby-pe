@@ -266,3 +266,26 @@ Verification: 13 standard tests, both INT32 saturation sweeps, 4,000 random EMIT
 weight x data products, asynchronous strobe, and block mode against `GoldenPeBlock` in random
 command order. Gate level: standard and block tests with two cell-model sets, and the
 real-layer replay on Icarus 13 with IHP's own models. TT precheck has not been run; CI does it.
+
+## v3 trial: gate and self-run (branch `v3-trial`, 2027-01-01)
+
+Two commands on top of `ttihp27a`, which stays the submission. Same flow and same caveats: simulated only.
+
+| | v2 | + GEMIT | + RUN | both |
+|---|---|---|---|---|
+| Cell area, 1x1 tile | 23,437 um^2, 81.0% | 23,812, 82.3% | 23,868, 82.5% | 24,037, 83.1% |
+| Energy per MAC, single / block | 48 / 35 pJ | - | - | 50 / 37 pJ |
+| Idle power at 100 MHz | 0.040 mW | - | - | 0.040 mW |
+
+- RUN: 19.6 pJ per MAC, 1.30 mW at 100 MHz (simulated), against 0.040 mW idle.
+- GEMIT, four results that all miss: 1 command and 106 clocks, against 4 commands, 4 reads and 128 clocks;
+  616 against 631 pJ per block. The gain is host traffic, not chip time or energy.
+- Setup slack, slow corner: +0.73 ns. The worst path starts at the command pins, which are stable for two
+  clocks before use, so `src/pe.sdc` now says so at signoff: +2.68 ns on the same layout.
+- Rejected: taking `start` out of the lane select (3.7% more area, +1.35 ns without the pin rule).
+- IHP ships SRAM macros for this process. 256x8 is 236.8 x 74.1 um: too wide for a 1x1 or 1x2 tile, fits 2x1
+  (419.5 x 155.0). Not checked whether the shuttle accepts them.
+- Checks on the final layout: 28 RTL jobs and 18 gate-level jobs pass; DRC, LVS, antenna, setup and hold 0.
+  TT precheck not run.
+- Bug found by test: with strobe dropped mid-RUN the gated clock stopped before `stb_d` cleared,
+  and the next command was lost. The clock now also runs while `stb_d` is set.

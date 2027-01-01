@@ -11,3 +11,9 @@ foreach bank {l_q l_w l_acc l0 l1 l2 l3 l4 l5 l6 l7 l8} {
     set_multicycle_path 1 -hold  -through $q
   }
 }
+
+# The command and data pins are held from strobe high until done, and strobe takes
+# two clocks through the synchroniser, so a command uses them in their second clock.
+set pins [get_ports {ui_in[*] uio_in[0] uio_in[1] uio_in[2]}]
+set_multicycle_path 2 -setup -from $pins
+set_multicycle_path 1 -hold  -from $pins

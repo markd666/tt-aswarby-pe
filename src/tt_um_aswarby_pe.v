@@ -21,6 +21,16 @@
  * strobes. Rows are weights, columns are data bytes, and a pointer {col, row}
  * steps by itself; each MAC command runs both weights, one per clock.
  *
+ * GEMIT is EMIT with a signed threshold on ui_in. In block mode it goes on from
+ * lane to lane and stops at the first result >= threshold, or after lane 3. With
+ * the result on show, uio_out[7] is the hit flag and rd_sel != 0 reads the lane
+ * pointer, which is already one past the lane reported.
+ *
+ * RUN repeats the block-mode MAC for as long as strobe is high, one pass of two
+ * MACs every three clocks, with no help from the host. The data byte is ui_in
+ * XOR the low byte of row 0 in the other column, which no pass writes while it
+ * reads. Hold cmd and ui_in for four clocks after dropping strobe.
+ *
  * Weights, accumulators, configuration and q are latches (pe_cells.v). A bank is
  * written in the second half of a clock in which its input is stable and nothing
  * uses its output. src/pe.sdc states exactly that, no more.
@@ -31,14 +41,14 @@
  * Pin map
  *   ui_in[7:0]   data byte (signed weight / activation, or config byte)
  *   uio_in[2:0]  command: 000 NOP / 001 load weight / 010 MAC / 011 clear /
- *                         100 LOAD_CFG / 101 EMIT / 11x reserved (NOP)
+ *                         100 LOAD_CFG / 101 EMIT / 110 GEMIT / 111 RUN
  *   uio_in[3]    strobe : may be asynchronous to clk; hold ui_in and cmd stable
  *                         from strobe high until done
  *   uio_in[5:4]  rd_sel : accumulator byte shown on uo_out
  *   uo_out[7:0]  accumulator byte, or the EMIT result from done until the next
  *                command
  *   uio_out[6]   done   : command complete; held until strobe is released
- *   uio_out[7]   ovf    : sticky accumulator saturation flag
+ *   uio_out[7]   ovf    : sticky accumulator saturation flag (hit flag after GEMIT)
  *
  * Copyright (c) 2026 Mark Shilton
  * SPDX-License-Identifier: Apache-2.0
@@ -46,7 +56,10 @@
 
 `default_nettype none
 
-module tt_um_aswarby_pe (
+module tt_um_aswarby_pe #(
+    parameter GATE = 1,     // command 110, GEMIT
+    parameter RUN  = 1      // command 111, RUN
+) (
     input  wire [7:0] ui_in,
     output wire [7:0] uo_out,
     input  wire [7:0] uio_in,
@@ -93,10 +106,16 @@ module tt_um_aswarby_pe (
                    MAC2 = 3'd7;   // block mode: second weight, same data
   (* fsm_encoding = "none" *) reg [2:0] state;
 
-  wire start = stb[1] & ~stb_d & (state == IDLE);
+  wire c_run  = (RUN != 0) & (cmd == 3'd7);
+  wire c_gem  = (GATE != 0) & (cmd == 3'd6);
+  wire c_mac  = (cmd == CMD_MAC) | c_run;
+  wire c_emit = (cmd == CMD_EMIT) | c_gem;
+
+  // RUN, and GEMIT with lanes left, come back to IDLE without done: start again.
+  wire start = stb[1] & (~stb_d | ((c_run | c_gem) & ~done)) & (state == IDLE);
 
   // ---- clock gate: between commands only the synchroniser is clocked ----------
-  pe_icg i_top (.clk(clk), .en(start | (state != IDLE) | (done & ~stb[1])), .gclk(gck));
+  pe_icg i_top (.clk(clk), .en(start | (state != IDLE) | ((done | stb_d) & ~stb[1])), .gclk(gck));
 
   // ---- configuration ---------------------------------------------------------
   wire [15:0] m0, mhs;
@@ -119,7 +138,7 @@ module tt_um_aswarby_pe (
   reg               sticky;    // OR of every bit shifted out below t[0]
   reg        [5:0]  cnt;
   wire signed [7:0] q;         // linear point
-  reg               ovf, done, show;
+  reg               ovf, done, show, hit;
 
   // ---- step control ----------------------------------------------------------
   // A scaling pass multiplies for 16 steps, shifts, and ends by adding the zero
@@ -148,8 +167,9 @@ module tt_um_aswarby_pe (
   wire               r_a    = (mac & blk) ? (state == MAC2) : row;
   wire signed [7:0]  weight = (state == MAC2) ? w2[15:8] : w2[7:0];
   wire signed [31:0] acc    = a4[32*{col, r_a} +: 32];
-  wire signed [15:0] prod   = weight * $signed(ui_in);
-  wire mac  = (start & (cmd == CMD_MAC)) | (state == MAC2);
+  wire signed [7:0]  data   = ui_in ^ (a4[{~col, 6'd0} +: 8] & {8{c_run}});
+  wire signed [15:0] prod   = weight * data;
+  wire mac  = (start & c_mac) | (state == MAC2);
   wire t_on = (state == REQ) | (state == MUL) | (state == HSW);
 
   // ---- the adder -------------------------------------------------------------
@@ -182,7 +202,10 @@ module tt_um_aswarby_pe (
   wire [7:0] t8      = (ovf_q ? {t[33], {7{~t[33]}}} : t[7:0]);
 
   // An EMIT steps the pointer when its result is ready.
-  wire adv = blk & ((state == ACT & cnt[0] & ~act) | (state == SATY));
+  wire last  = (state == ACT & cnt[0] & ~act) | (state == SATY);
+  wire adv   = blk & last;
+  wire above = $signed(s[8:1]) >= $signed(ui_in);
+  wire stop  = ~c_gem | above | ~blk | (row & col);
 
   // ---- latch banks -----------------------------------------------------------
   wire g_q;
@@ -200,7 +223,7 @@ module tt_um_aswarby_pe (
       pe_latch #(8) l_w (.g(g_w[i]), .rst_n(rn), .d(ui_in), .q(w2[8*i +: 8]));
     end
     for (i = 0; i < 4; i = i + 1) begin : ga
-      pe_pulse i_a (.clk(gck), .on(state == WB | state == MAC2), .sel(~cmd[2] & cmd[1] & (cmd[0] | {col, blk & (state == WB)} == i)), .g(g_acc[i]));
+      pe_pulse i_a (.clk(gck), .on(state == WB | state == MAC2), .sel((c_mac | cmd == CMD_CLEAR) & (~c_mac | {col, blk & (state == WB)} == i)), .g(g_acc[i]));
       pe_latch #(32) l_acc (.g(g_acc[i]), .rst_n(rn), .d(sat), .q(a4[32*i +: 32]));
     end
   endgenerate
@@ -214,6 +237,7 @@ module tt_um_aswarby_pe (
       ovf    <= 1'b0;
       done   <= 1'b0;
       show   <= 1'b0;
+      hit    <= 1'b0;
       row    <= 1'b0;
       col    <= 1'b0;
     end else begin
@@ -223,7 +247,7 @@ module tt_um_aswarby_pe (
         col <= 1'b0;
       end else begin
         if ((blk & (state == WB) & (cmd == CMD_LOADW)) | adv) row <= ~row;
-        if ((blk & (state == WB) & (cmd == CMD_MAC)) | (adv & row)) col <= ~col;
+        if ((blk & (state == WB) & c_mac) | (adv & row)) col <= ~col;
       end
 
       case (state)
@@ -232,14 +256,14 @@ module tt_um_aswarby_pe (
           sticky <= 1'b0;
           if (cmd != CMD_CFG) cnt <= 6'd0;
           show   <= 1'b0;
-          state  <= (cmd == CMD_EMIT) ? REQ : (mac & blk) ? MAC2 : WB;
+          state  <= c_emit ? REQ : (mac & blk) ? MAC2 : WB;
           if (mac)              ovf <= ovf | ovf_acc;
           if (cmd == CMD_CLEAR) ovf <= 1'b0;
         end
 
         WB: begin
           if (cmd == CMD_CFG) cnt <= (cnt[3:0] == 4'd10) ? 6'd0 : cnt + 6'd1;
-          done  <= 1'b1;
+          done  <= ~c_run;
           state <= IDLE;
         end
 
@@ -260,7 +284,8 @@ module tt_um_aswarby_pe (
           if (act) state <= MUL;
           else begin
             show  <= 1'b1;
-            done  <= 1'b1;
+            done  <= stop;
+            hit   <= c_gem ? above : ovf;
             state <= IDLE;
           end
         end
@@ -281,9 +306,11 @@ module tt_um_aswarby_pe (
           t     <= s[34:1];
           cnt   <= 6'd0;
           show  <= 1'b1;
-          done  <= 1'b1;
+          done  <= stop;
+          hit   <= c_gem ? above : ovf;
           state <= IDLE;
         end
+
         MAC2: begin
           t     <= s[34:1];
           ovf   <= ovf | ovf_acc;
@@ -293,8 +320,8 @@ module tt_um_aswarby_pe (
     end
 
   // ---- pins ------------------------------------------------------------------
-  assign uo_out  = show ? t[7:0] : acc[8*rd_sel +: 8];
-  assign uio_out = {ovf, done, {6{rn}}};    // the low six are inputs; rn saves tie cells
+  assign uo_out  = ~show ? acc[8*rd_sel +: 8] : ((GATE != 0) & (rd_sel != 2'd0)) ? {6'd0, col, row} : t[7:0];
+  assign uio_out = {((GATE != 0) & show) ? hit : ovf, done, {6{rn}}};    // the low six are inputs; rn saves tie cells
   assign uio_oe  = 8'b1100_0000;
 
   wire _unused = &{ena, uio_in[7:6], c[35], 1'b0};

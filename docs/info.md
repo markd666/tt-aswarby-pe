@@ -26,6 +26,8 @@ one operation), 3-bit command on `uio[2:0]`:
 | 011 | CLEAR — zero the accumulator + sticky overflow flag |
 | 100 | LOAD_CFG — write config registers (auto-incrementing pointer) |
 | 101 | EMIT — requantize the accumulator to INT8 + apply activation |
+| 110 | GEMIT — gated EMIT, signed threshold on `ui_in` |
+| 111 | RUN — repeat block-mode MACs while strobe is high |
 
 **Block mode** (config byte 2, bit 6) is a 2x2 kernel: two weights by two data bytes on
 four accumulators. LOAD_W, LOAD_W, MAC, MAC performs four MACs in four strobes instead of
@@ -34,6 +36,18 @@ successive MACs alternate between the two data columns. EMIT returns (w0,x0), (w
 (w0,x1), (w1,x1) in turn and then starts over; readback shows the accumulator the next EMIT
 will use. CLEAR zeroes all four and restarts the order; the weights stay. The overflow flag
 is shared. With the bit at 0 the chip behaves exactly as described above.
+
+**GEMIT** reports only results at or above the threshold on `ui_in`. In block mode one command
+works through the lanes and stops at the first hit, or after the last lane. While the result
+is on show `uio[7]` is the hit flag and any `rd_sel` other than 0 reads the lane pointer,
+which is one past the lane reported. Repeat until the pointer is back at 0. A full scan can
+take about 500 clocks with Hard-Swish.
+
+**RUN** is for power and speed measurements. Load two weights in block mode, put a key on
+`ui_in` and hold strobe: the chip does two MACs every three clocks with no host activity, and
+never raises DONE. The data byte is the key XOR the low byte of an accumulator, so the result is
+exactly predictable: ceil(clocks / 3) passes of `GoldenPeBlock.run`. Hold the command and key for
+four clocks after dropping strobe.
 
 Load all eleven config bytes before using the PE: storage is shared between the two
 activation kinds, and byte 2 decides which pair is kept.
