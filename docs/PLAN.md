@@ -283,8 +283,9 @@ Two commands on top of `ttihp27a`, which stays the submission. Same flow and sam
 - Setup slack, slow corner: +0.73 ns. The worst path starts at the command pins, which are stable for two
   clocks before use, so `src/pe.sdc` now says so at signoff: +2.68 ns on the same layout.
 - Rejected: taking `start` out of the lane select (3.7% more area, +1.35 ns without the pin rule).
-- IHP ships SRAM macros for this process. 256x8 is 236.8 x 74.1 um: too wide for a 1x1 or 1x2 tile, fits 2x1
-  (419.5 x 155.0). Not checked whether the shuttle accepts them.
+- SRAM macros are accepted on TTIHP27a: TinyTapeout/ttihp-cmos5l-sram-example (256x16 in 2x2, CI green incl. precheck)
+  and tt_um_tinytracer (512x16) is already on the shuttle. Not yet silicon-proven on CMOS5L. The macros cannot be
+  rotated (vertical Metal4 power) and there is no 2x1 tile, so **2x2 is the smallest size** (up to 512x16, 1 KB).
 - Checks on the final layout: 28 RTL jobs and 18 gate-level jobs pass; DRC, LVS, antenna, setup and hold 0.
   TT precheck not run.
 - Bug found by test: with strobe dropped mid-RUN the gated clock stopped before `stb_d` cleared,
