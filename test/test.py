@@ -1,474 +1,326 @@
-# SPDX-FileCopyrightText: © 2026 Mark Shilton
-# SPDX-License-Identifier: Apache-2.0
-"""cocotb testbench for tt_um_aswarby_pe (P1: v1 MAC behind the v2 interface).
-
-The golden model is imported from model/pe_golden.py — the frozen P0 spec —
-rather than redefined here (the v1 testbench inlined its GoldenMac; v2 keeps
-exactly one source of arithmetic truth).
-
-v2 pin map under test:
-    uio_in[2:0] cmd / uio_in[3] strobe / uio_in[5:4] rd_sel
-    uio_out[6] done / uio_out[7] ovf
-"""
-
-import os
-import random
-import sys
-
-import cocotb
+"""The chip against model/pe_golden.py. Every test can be run alone: COCOTB_TEST_FILTER=name."""
+import json, os, random, sys
+from pathlib import Path
+import cocotb, cocotb.utils
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, Timer
+from cocotb.triggers import ClockCycles
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "model"))
-from pe_golden import (  # noqa: E402
-    ACT_CLAMP,
-    ACT_HSWISH,
-    INT32_MAX,
-    INT32_MIN,
-    GoldenPe,
-    hswish_params,
-    quantize_multiplier_q15,
-)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "model"))
+from pe_golden import GoldenEngine, GoldenPe  # noqa: E402
 
-# Exhaustive saturation sweeps are minutes-long at RTL and unusable at gate
-# level, so they always skip under gate-level sim (GATES=yes) and can be
-# skipped on demand with SKIP_SLOW=1.  (v1 convention, unchanged.)
-_SKIP_SLOW = os.environ.get("SKIP_SLOW") == "1" or os.environ.get("GATES") == "yes"
-
-# v2 command encoding (3 bits; 000..011 match v1's 2-bit codes)
-CMD_NOP = 0
-CMD_LOADW = 1
-CMD_MAC = 2
-CMD_CLEAR = 3
-CMD_LOAD_CFG = 4  # inert until P2
-CMD_EMIT = 5      # inert until P2
-
-
-# ----------------------------------------------------------------------------
-# Pin helpers
-# ----------------------------------------------------------------------------
-def s8_bits(v):
-    """Two's-complement byte for a signed value in [-128, 127]."""
-    return v & 0xFF
-
-
-def uio_inputs(cmd=0, strobe=0, rd_sel=0):
-    return (cmd & 7) | ((strobe & 1) << 3) | ((rd_sel & 3) << 4)
-
-
-def done_flag(dut):
-    return (int(dut.uio_out.value) >> 6) & 1
-
-
-def ovf_flag(dut):
-    return (int(dut.uio_out.value) >> 7) & 1
+NOP, LOADW, MAC, CLEAR, CFG, EMIT, GEMIT, RUN = range(8)
+SEED = int(os.environ.get("DEEP_SEED", "1"))
+N = int(os.environ.get("DEEP_N", "1"))          # multiplies the length of the random tests
 
 
 async def reset(dut):
     cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
-    dut.ena.value = 1
-    dut.ui_in.value = 0
-    dut.uio_in.value = 0
-    dut.rst_n.value = 0
+    dut.ena.value = 1; dut.ui_in.value = 0; dut.uio_in.value = 0; dut.rst_n.value = 0
     await ClockCycles(dut.clk, 5)
     dut.rst_n.value = 1
-    await ClockCycles(dut.clk, 2)
+    await ClockCycles(dut.clk, 5)
 
 
-async def op(dut, cmd, data=0, limit=220):
-    """Present cmd+data, pulse strobe once, wait for the done flag, re-arm."""
-    dut.ui_in.value = s8_bits(data)
-    dut.uio_in.value = uio_inputs(cmd=cmd, strobe=0)
+def done(dut): return int(dut.uio_out.value) >> 6 & 1
+def flag(dut): return int(dut.uio_out.value) >> 7 & 1
+
+
+async def op(dut, cmd, data=0):
+    """One command with the full handshake. -> clocks until done"""
+    dut.ui_in.value = data & 0xFF; dut.uio_in.value = cmd
     await ClockCycles(dut.clk, 1)
-    dut.uio_in.value = uio_inputs(cmd=cmd, strobe=1)
-    # Wait for done; bounded so a hang fails loudly. EMIT is the longest
-    # command (up to 124 cycles for hard-swish with maximum shift counts).
-    seen_done = False
-    for _ in range(limit):
+    dut.uio_in.value = cmd | 8
+    for k in range(200):
         await ClockCycles(dut.clk, 1)
-        if done_flag(dut):
-            seen_done = True
-            break
-    assert seen_done, f"no done pulse for cmd={cmd}"
-    dut.uio_in.value = uio_inputs(cmd=cmd, strobe=0)
-    await ClockCycles(dut.clk, 2)
+        if done(dut): break
+    else: assert False, f"no done for command {cmd}"
+    dut.uio_in.value = cmd
+    await ClockCycles(dut.clk, 4)
+    assert not done(dut)
+    return k
+
+
+async def stream(dut, cmd, data):
+    """One byte every four clocks, done ignored."""
+    for b in data:
+        dut.ui_in.value = b & 0xFF; dut.uio_in.value = cmd | 8
+        await ClockCycles(dut.clk, 2)
+        dut.uio_in.value = cmd
+        await ClockCycles(dut.clk, 2)
 
 
 async def read_acc(dut):
-    """Stream the 32-bit accumulator out byte-by-byte and reassemble (signed)."""
-    val = 0
+    """Needs a command other than EMIT/GEMIT before it (NOP will do)."""
+    v = 0
     for i in range(4):
-        dut.uio_in.value = uio_inputs(rd_sel=i)
+        dut.uio_in.value = i << 4
         await ClockCycles(dut.clk, 1)
-        val |= (int(dut.uo_out.value) & 0xFF) << (8 * i)
-    if val >= 2**31:
-        val -= 2**32
-    return val
+        v |= int(dut.uo_out.value) << 8 * i
+    return v - (v >> 31 << 32)
 
 
-# ----------------------------------------------------------------------------
-# Tests
-# ----------------------------------------------------------------------------
-@cocotb.test()
-async def test_reset_zero(dut):
-    await reset(dut)
-    assert await read_acc(dut) == 0
-    assert ovf_flag(dut) == 0
-
-
-@cocotb.test()
-async def test_basic_mac(dut):
-    await reset(dut)
-    await op(dut, CMD_LOADW, 3)
-    await op(dut, CMD_MAC, 5)
-    assert await read_acc(dut) == 15
-    await op(dut, CMD_MAC, 5)
-    assert await read_acc(dut) == 30
-    await op(dut, CMD_CLEAR)
-    assert await read_acc(dut) == 0
-
-
-@cocotb.test()
-async def test_signed(dut):
-    await reset(dut)
-    await op(dut, CMD_LOADW, -4)
-    await op(dut, CMD_MAC, 7)        # -28
-    assert await read_acc(dut) == -28
-    await op(dut, CMD_MAC, -3)       # -28 + 12 = -16
-    assert await read_acc(dut) == -16
-    # New weight is stationary across subsequent activations.
-    await op(dut, CMD_LOADW, -128)
-    await op(dut, CMD_MAC, -128)     # -16 + 16384 = 16368
-    assert await read_acc(dut) == 16368
-
-
-@cocotb.test()
-async def test_clear_resets_ovf(dut):
-    await reset(dut)
-    await op(dut, CMD_LOADW, 100)
-    await op(dut, CMD_MAC, 100)      # 10000, no overflow
-    assert ovf_flag(dut) == 0
-    await op(dut, CMD_CLEAR)
-    assert await read_acc(dut) == 0
-    assert ovf_flag(dut) == 0
-
-
-@cocotb.test()
-async def test_v2_opcodes_dont_touch_mac_state(dut):
-    """LOAD_CFG/EMIT must leave MAC state untouched — and EMIT (101) must NOT
-    alias into LOADW (01) inside the core (the cmd[2] gate). The NOP after
-    EMIT re-arms the accumulator view on uo_out (EMIT switches it to the
-    result register)."""
-    await reset(dut)
-    await op(dut, CMD_LOADW, 11)
-    await op(dut, CMD_MAC, 10)               # acc = 110
-    assert await read_acc(dut) == 110
-    await op(dut, CMD_LOAD_CFG, 0x55)        # done pulses (asserted inside op)
-    await op(dut, CMD_NOP)                   # restart cfg pointer after stray write
-    await op(dut, CMD_EMIT, 77)              # would clobber weight if aliased
-    await op(dut, CMD_NOP)                   # back to accumulator view
-    assert await read_acc(dut) == 110        # acc untouched
-    await op(dut, CMD_MAC, 10)               # weight must still be 11
-    assert await read_acc(dut) == 220
-
-
-@cocotb.test()
-async def test_random_sequence(dut):
-    await reset(dut)
-    gold = GoldenPe()
-    rng = random.Random(7)
-    await op(dut, CMD_CLEAR)
-    gold.clear()
-    for _ in range(150):
-        choice = rng.random()
-        if choice < 0.25:
-            w = rng.randint(-128, 127)
-            await op(dut, CMD_LOADW, w)
-            gold.load_w(w)
-        elif choice < 0.95:
-            a = rng.randint(-128, 127)
-            await op(dut, CMD_MAC, a)
-            gold.mac(a)
-        else:
-            await op(dut, CMD_CLEAR)
-            gold.clear()
-        assert await read_acc(dut) == gold.acc, f"acc mismatch, expected {gold.acc}"
-        assert ovf_flag(dut) == gold.ovf
-
-
-# ----------------------------------------------------------------------------
-# P2: LOAD_CFG + EMIT (requantize + activation)
-# ----------------------------------------------------------------------------
-async def load_cfg(dut, gold):
-    """Push the golden model's current config into the DUT byte-by-byte.
-    A leading NOP resets the cfg write pointer (the pe_cfg contract)."""
-    await op(dut, CMD_NOP)
-    for b in gold.cfg_bytes():
-        await op(dut, CMD_LOAD_CFG, b if b < 128 else b - 256)
-
-
-async def read_result(dut):
-    """uo_out shows the EMIT result until the next strobed command."""
+async def result(dut):
+    dut.uio_in.value = 0
     await ClockCycles(dut.clk, 1)
-    v = int(dut.uo_out.value) & 0xFF
-    return v - 256 if v >= 128 else v
+    v = int(dut.uo_out.value)
+    return v - (v >> 7 << 8)
+
+
+async def pointer(dut):
+    dut.uio_in.value = 1 << 4
+    await ClockCycles(dut.clk, 1)
+    return int(dut.uo_out.value)
+
+
+async def config(dut, g):
+    await op(dut, NOP)
+    for b in g.cfg_bytes(): await op(dut, CFG, b)
+
+
+async def clear(dut, g, base=0):
+    await op(dut, CLEAR, base); g.clear(base)
+
+
+async def check_lanes(dut, g, where):
+    """Every accumulator, by stepping the pointer with EMIT; checks the results too."""
+    for _ in range(g.n):
+        await op(dut, NOP); a = await read_acc(dut)
+        assert a == g.acc and flag(dut) == g.ovf, (where, g.lane, a, g.acc, flag(dut), g.ovf)
+        await op(dut, EMIT); r = await result(dut); e = g.emit()
+        assert r == e and await pointer(dut) == g.lane, (where, g.lane, r, e)
+
+
+def s8(r): return r.choice([-128, 127, 0]) if r.random() < .1 else r.randint(-128, 127)
+
+
+def random_cfg(r):
+    g = GoldenPe()
+    g.m0 = r.randint(16384, 32767); g.n = r.randint(0, 12); g.zp = r.randint(-128, 127)
+    g.act = r.randint(0, 1); g.qmin, g.qmax = sorted(r.randint(-128, 127) for _ in "ab")
+    g.q3 = r.randint(0, 255); g.q6 = r.randint(0, 255); g.mhs = r.randint(16384, 32767); g.nhs = r.randint(0, 6)
+    return g
 
 
 @cocotb.test()
-async def test_emit_basic_requant(dut):
-    """Known config, small accumulation, clamp activation = passthrough."""
-    await reset(dut)
-    gold = GoldenPe()
-    gold.m0, gold.n = quantize_multiplier_q15(0.05)
-    gold.zp = -10
-    await load_cfg(dut, gold)
-    await op(dut, CMD_LOADW, 25)
-    gold.load_w(25)
-    for a in (40, 40, 33):
-        await op(dut, CMD_MAC, a)
-        gold.mac(a)
-    await op(dut, CMD_EMIT)
-    assert await read_result(dut) == gold.emit()   # 113*25*0.05 - 10 ~= 131 -> clamps
-    # result view drops back to the accumulator on the next command...
-    await op(dut, CMD_NOP)
-    assert await read_acc(dut) == gold.acc
-    # ...and EMIT is repeatable: acc was not consumed.
-    await op(dut, CMD_EMIT)
-    assert await read_result(dut) == gold.emit()
-
-
-@cocotb.test()
-async def test_emit_relu_relu6_bounds(dut):
-    """ReLU/ReLU6 as clamp bounds, negative accumulations clamp to zp."""
-    await reset(dut)
-    gold = GoldenPe()
-    gold.m0, gold.n = quantize_multiplier_q15(0.013)
-    gold.zp = -10
-    gold.qmin = gold.zp              # fused ReLU
-    gold.qmax = 127
-    await load_cfg(dut, gold)
-    await op(dut, CMD_LOADW, -100)
-    gold.load_w(-100)
-    await op(dut, CMD_MAC, 100)      # acc = -10000 -> well below zero
-    gold.mac(100)
-    await op(dut, CMD_EMIT)
-    assert await read_result(dut) == gold.emit() == gold.zp
-
-
-@cocotb.test()
-async def test_random_layers_vs_golden(dut):
-    """Randomized end-to-end micro-layers: cfg + MACs + EMIT vs GoldenPe."""
-    await reset(dut)
-    rng = random.Random(11)
-    for trial in range(25):
-        gold = GoldenPe()
-        gold.m0, gold.n = quantize_multiplier_q15(10 ** rng.uniform(-4, -1e-4))
-        gold.zp = rng.randint(-128, 127)
-        lo, hi = sorted((rng.randint(-128, 127), rng.randint(-128, 127)))
-        gold.qmin, gold.qmax = lo, hi
-        gold.act = ACT_CLAMP
-        await load_cfg(dut, gold)
-        await op(dut, CMD_CLEAR)
-        gold.clear()
-        w = rng.choice([rng.randint(-128, 127), -128, 127])
-        await op(dut, CMD_LOADW, w)
-        gold.load_w(w)
-        for _ in range(rng.randint(1, 10)):
-            a = rng.choice([rng.randint(-128, 127), -128, 127])
-            await op(dut, CMD_MAC, a)
-            gold.mac(a)
-        await op(dut, CMD_EMIT)
-        got = await read_result(dut)
-        want = gold.emit()
-        assert got == want, (
-            f"trial {trial}: emit {got} != golden {want} "
-            f"(acc={gold.acc} m0={gold.m0} n={gold.n} zp={gold.zp} "
-            f"qmin={gold.qmin} qmax={gold.qmax})"
-        )
-
-
-@cocotb.test()
-async def test_hardswish_sweep_vs_golden(dut):
-    """Hard-swish across the full int8 input range at three scales.
-
-    Identity requant trick: acc = 2*(q - zp) with m0 = 2^14, n = 0 makes the
-    linear point land exactly on q (no rounding ambiguity), so the sweep
-    isolates the activation datapath."""
-    await reset(dut)
-    for scale, zp in [(3 / 127, 0), (0.05, -20), (0.043, 5)]:
-        gold = GoldenPe()
-        gold.m0, gold.n = 1 << 14, 0
-        gold.zp = zp
-        gold.act = ACT_HSWISH
-        for k, v in hswish_params(scale, zp).items():
-            setattr(gold, k, v)
-        await load_cfg(dut, gold)
-        await op(dut, CMD_LOADW, 1)
-        gold.load_w(1)
-        for q in range(-128, 128, 3):       # step 3: 86 points per scale
-            target = 2 * (q - zp)           # |target| <= 510
-            await op(dut, CMD_CLEAR)
-            gold.clear()
-            rem = target                    # accumulate in int8-sized chunks
-            while rem != 0:
-                chunk = max(-128, min(127, rem))
-                await op(dut, CMD_MAC, chunk)
-                gold.mac(chunk)
-                rem -= chunk
-            await op(dut, CMD_EMIT)
-            got = await read_result(dut)
-            want = gold.emit()
-            assert got == want, (
-                f"hswish scale={scale} zp={zp} q={q}: {got} != {want}"
-            )
-
-
-@cocotb.test()
-async def test_cfg_pointer_resets_on_other_commands(dut):
-    """A partial cfg write followed by any other command restarts the pointer
-    at byte 0 — a stale pointer would corrupt M0 and skew the EMIT result."""
-    await reset(dut)
-    gold = GoldenPe()
-    gold.m0, gold.n = quantize_multiplier_q15(0.25)
-    gold.zp = 7
-    # Write garbage into the first three cfg slots, then abandon mid-block.
-    await op(dut, CMD_NOP)
-    for b in (0x12, 0x34, 0x1F):
-        await op(dut, CMD_LOAD_CFG, b)
-    # The full reload must land at byte 0 again (load_cfg NOPs first).
-    await load_cfg(dut, gold)
-    await op(dut, CMD_LOADW, 64)
-    gold.load_w(64)
-    await op(dut, CMD_MAC, 64)
-    gold.mac(64)
-    await op(dut, CMD_EMIT)
-    assert await read_result(dut) == gold.emit()
-
-
-_VECTORS = os.path.join(os.path.dirname(__file__), "vectors", "v5p2_layer0.json")
-
-
-@cocotb.test(skip=not os.path.exists(_VECTORS))
-async def test_real_layer_vectors(dut):
-    """Replay a quantized layer of the deployed v5.2 SAR ship detector.
-
-    test/vectors/v5p2_layer0.json (tools/export_layer_vectors.py) carries the
-    LOAD_CFG block and, per real output pixel, the exact (LOAD_W, MAC) stream
-    — conv weights x SAR pixels plus bias-correction terms — and the golden
-    model's expected int8 EMIT result. The same file later replays on the TT
-    FPGA breakout and the silicon via the demoboard SDK."""
-    import json
-
-    with open(_VECTORS) as f:
-        vec = json.load(f)
-    await reset(dut)
-    await op(dut, CMD_NOP)                      # reset cfg write pointer
-    for b in vec["cfg_bytes"]:
-        await op(dut, CMD_LOAD_CFG, b if b < 128 else b - 256)
-    for i, px in enumerate(vec["pixels"]):
-        await op(dut, CMD_CLEAR)
-        for w, a in px["ops"]:
-            await op(dut, CMD_LOADW, w)
-            await op(dut, CMD_MAC, a)
-        await op(dut, CMD_EMIT)
-        got = await read_result(dut)
-        assert got == px["expected"], (
-            f"pixel {i}: DUT {got} != golden {px['expected']} "
-            f"(float ref {px['float_ref_q']})"
-        )
-
-
-@cocotb.test(skip=_SKIP_SLOW)
-async def test_positive_saturation(dut):
-    # weight=-128, data=-128 -> +16384 per MAC. 2^31 / 2^14 = 131072 MACs lands
-    # exactly on +2^31, one past INT32_MAX, so the final add must clamp + flag.
-    await reset(dut)
-    gold = GoldenPe()
-    await op(dut, CMD_CLEAR)
-    gold.clear()
-    await op(dut, CMD_LOADW, -128)
-    gold.load_w(-128)
-
-    base_mac = uio_inputs(cmd=CMD_MAC)
-    dut.ui_in.value = s8_bits(-128)
-    # 7-cycle period (2 high / 5 low) keeps ops spaced wider than the 4-deep
-    # pipeline so each MAC fully commits before the next one is issued.
-    N = 131072
-    for _ in range(N):
-        dut.uio_in.value = base_mac | (1 << 3)   # strobe high
-        await ClockCycles(dut.clk, 2)
-        dut.uio_in.value = base_mac              # strobe low (re-arm)
-        await ClockCycles(dut.clk, 5)
-        gold.mac(-128)
-
-    assert gold.acc == INT32_MAX               # golden sanity: it saturated
-    assert await read_acc(dut) == INT32_MAX
-    assert ovf_flag(dut) == 1
-
-
-@cocotb.test(skip=_SKIP_SLOW)
-async def test_negative_saturation(dut):
-    # weight=127, data=-128 -> -16256 per MAC. ~132137 MACs cross -2^31.
-    await reset(dut)
-    gold = GoldenPe()
-    await op(dut, CMD_CLEAR)
-    gold.clear()
-    await op(dut, CMD_LOADW, 127)
-    gold.load_w(127)
-
-    base_mac = uio_inputs(cmd=CMD_MAC)
-    dut.ui_in.value = s8_bits(-128)
-    # Enough iterations to cross -2^31: ceil(2^31 / 16256) = 132137.
-    N = 132137
-    for _ in range(N):
-        dut.uio_in.value = base_mac | (1 << 3)
-        await ClockCycles(dut.clk, 2)
-        dut.uio_in.value = base_mac
-        await ClockCycles(dut.clk, 5)
-        gold.mac(-128)
-
-    assert gold.acc == INT32_MIN
-    assert await read_acc(dut) == INT32_MIN
-    assert ovf_flag(dut) == 1
-
-
-@cocotb.test()
-async def test_async_strobe_and_held_done(dut):
-    """Strobe edges at any phase of clk; done is a level the host can poll slowly."""
-    await reset(dut)
-    r = random.Random(5)
-
-    async def cmd(c, d=0):
-        dut.ui_in.value = s8_bits(d)
-        dut.uio_in.value = uio_inputs(cmd=c)
-        await Timer(r.randint(1, 23), "ns")
-        dut.uio_in.value = uio_inputs(cmd=c, strobe=1)
-        for _ in range(3000):
-            await Timer(r.randint(1, 40), "ns")
-            if done_flag(dut):
-                break
-        await Timer(r.randint(1, 200), "ns")
-        assert done_flag(dut), "done must hold until strobe falls"
-        dut.uio_in.value = uio_inputs(cmd=c)
-        await Timer(50, "ns")
-        assert not done_flag(dut)
-
+async def memory(dut):
+    """All 1,024 bytes written and read back; then single-byte writes disturb nothing."""
+    await reset(dut); r = random.Random(SEED); g = GoldenEngine(); await clear(dut, g)
+    w = [r.randint(0, 255) for _ in range(1024)]
+    await stream(dut, LOADW, w)
+    for b in w: g.loadw(b)
+    await clear(dut, g)
+    for k in range(1024):
+        await op(dut, EMIT, 1); assert await result(dut) == g.peek(), k
     for _ in range(40):
-        g = GoldenPe()
-        g.m0, g.n = r.randint(16384, 32767), r.randint(0, 8)
-        g.zp, g.act = r.randint(-128, 127), r.randint(0, 1)
-        g.q3 = r.randint(1, 127)
-        g.q6 = 2 * g.q3
-        g.mhs, g.nhs = r.randint(0, 65535), r.randint(0, 6)
-        await cmd(CMD_NOP)
-        for b in g.cfg_bytes():
-            await cmd(CMD_LOAD_CFG, b)
-        await cmd(CMD_CLEAR)
-        for _ in range(r.randint(1, 12)):
-            w, a = r.randint(-128, 127), r.randint(-128, 127)
-            await cmd(CMD_LOADW, w)
-            g.load_w(w)
-            await cmd(CMD_MAC, a)
-            g.mac(a)
-        await cmd(CMD_EMIT)
-        assert await read_result(dut) == g.emit()
+        await clear(dut, g, r.randint(0, 255))
+        for _ in range(r.randint(0, 3)): await op(dut, EMIT, 1); g.peek()
+        b = r.randint(0, 255); await op(dut, LOADW, b); g.loadw(b)
+    for base in range(256):
+        await clear(dut, g, base); await op(dut, EMIT, 1); assert await result(dut) == g.peek()
+
+
+@cocotb.test()
+async def mac_random(dut):
+    """Random sizes, bases, configurations; streamed and handshaken bytes mixed."""
+    await reset(dut); r = random.Random(SEED + 10); g = GoldenEngine(); await clear(dut, g)
+    w = [s8(r) for _ in range(1024)]
+    await stream(dut, LOADW, w)
+    for b in w: g.loadw(b)
+    for it in range(30 * N):
+        g.cfg, g.pairs = random_cfg(r), r.randint(0, 3); await config(dut, g)
+        await clear(dut, g, r.randint(0, 255))
+        for _ in range(r.randint(1, 4)):
+            x = [s8(r) for _ in range(r.randint(1, 40))]
+            if r.random() < .6: await stream(dut, MAC, x)
+            else:
+                for b in x: await op(dut, MAC, b)
+            for b in x: g.mac(b)
+        await check_lanes(dut, g, it)
+
+
+@cocotb.test()
+async def soup(dut):
+    """Any command after any other, straight after a stream included."""
+    await reset(dut); r = random.Random(SEED + 20); g = GoldenEngine(); await clear(dut, g)
+    w = [s8(r) for _ in range(1024)]
+    await stream(dut, LOADW, w)
+    for b in w: g.loadw(b)
+    hits = ends = 0
+    for it in range(12 * N):
+        g.cfg, g.pairs = random_cfg(r), r.randint(0, 3); await config(dut, g); await clear(dut, g, r.randint(0, 255))
+        for _ in range(60):
+            k = r.choice("mmmmeegggggnpwc"); d = s8(r)
+            if k == "m":
+                x = [s8(r) for _ in range(r.randint(1, 9))]; await stream(dut, MAC, x)
+                for b in x: g.mac(b)
+            elif k == "e": await op(dut, EMIT, d & ~1); assert await result(dut) == g.emit()
+            elif k == "g":
+                e = g.gemit(); await op(dut, GEMIT, d); v = await result(dut)
+                assert flag(dut) == (e is not None) and (e is None or v == e), (it, e, v)
+                assert await pointer(dut) == g.lane
+                hits += e is not None; ends += e is None
+            elif k == "n": await op(dut, NOP, d)
+            elif k == "p": await op(dut, EMIT, d | 1); assert await result(dut) == g.peek()
+            elif k == "w":
+                await op(dut, LOADW, d); g.loadw(d)
+            elif r.random() < .4: await clear(dut, g, r.randint(0, 255))
+            if k not in "m" or r.random() < .5:
+                await op(dut, NOP); assert await read_acc(dut) == g.acc and flag(dut) == g.ovf, (it, k)
+    dut._log.info(f"gate: {hits} results, {ends} ends"); assert hits > 10 and ends > 10
+
+
+@cocotb.test()
+async def products(dut):
+    """Every weight x data product on both multipliers (W_STEP shards the weights)."""
+    await reset(dut); g = GoldenEngine(pairs=0); g.cfg.n = 0; await config(dut, g)
+    for w in range(int(os.environ.get("W_BASE", "0")), 256, int(os.environ.get("W_STEP", "32"))):
+        for d in range(256):
+            await op(dut, CLEAR, 0)
+            if d == 0: await op(dut, LOADW, w); await op(dut, LOADW, w ^ 0xFF); await op(dut, CLEAR, 0)
+            await stream(dut, MAC, [d]); await op(dut, NOP)
+            a = ((w ^ 128) - 128) * ((d ^ 128) - 128); b = (((w ^ 255) ^ 128) - 128) * ((d ^ 128) - 128)
+            assert await read_acc(dut) == a
+            if d % 16 == 15:
+                await op(dut, EMIT); await op(dut, NOP); assert await read_acc(dut) == b
+
+
+@cocotb.test()
+async def products_odd(dut):
+    """Every product on the odd lane, 256 at a time, as a running sum."""
+    await reset(dut); g = GoldenEngine(pairs=0); await config(dut, g)
+    for w in range(int(os.environ.get("W_BASE", "0")), 256, int(os.environ.get("W_STEP", "32"))):
+        await op(dut, CLEAR, 0); g.clear(0); g.mem = [7, w] * 512
+        await stream(dut, LOADW, [7, w] * 8); await op(dut, CLEAR, 0); tot = [0, 0]
+        for d in range(256):
+            if d % 8 == 0 and d: pass
+            await stream(dut, MAC, [d]); x = (d ^ 128) - 128
+            tot[0] += 7 * x; tot[1] += ((w ^ 128) - 128) * x
+            if d % 8 == 7:
+                await op(dut, EMIT); await op(dut, NOP); assert await read_acc(dut) == tot[1], (w, d)
+                await op(dut, CLEAR, 0); tot = [0, 0]
+
+
+@cocotb.test()
+async def saturate(dut):
+    """Both INT32 limits on all eight lanes, set up with RUN (key and weights fixed the data)."""
+    await reset(dut); g = GoldenEngine(); await config(dut, g); await clear(dut, g)
+    sign = -1 if os.environ.get("NEG") else 1
+    w = [-128, 127, -127, 126, -128, 127, 125, -126] * 128
+    await stream(dut, LOADW, w)
+    for b in w: g.loadw(b)
+    await clear(dut, g)
+    # -128 x -128 = 2^14, so 2^17 bytes reach the limit
+    x = -128 * sign
+    if sign < 0: x = 127
+    for blk in range(139 if sign < 0 else 134):
+        await stream(dut, MAC, [x] * 1000)
+    k = (139 if sign < 0 else 134) * 1000
+    lim = lambda v: max(-2**31, min(2**31 - 1, v))
+    for i in range(8):
+        g.lanes[i].acc = lim(w[i] * x * k); g.lanes[i].ovf = int(abs(w[i] * x * k) >= 2**31)
+    assert g.ovf
+    await check_lanes(dut, g, "sat")
+    for d in (x, -x - 1, 1, -1, 127, -128):
+        await stream(dut, MAC, [d]); g.ba = 0
+        for i in range(8):
+            g.lanes[i].acc = lim(g.lanes[i].acc + w[i] * d)
+        await check_lanes(dut, g, d)
+    await clear(dut, g); await op(dut, NOP); assert flag(dut) == 0
+
+
+async def run_cmd(dut, key, clocks):
+    dut.ui_in.value = key & 0xFF; dut.uio_in.value = RUN
+    await ClockCycles(dut.clk, 1)
+    dut.uio_in.value = RUN | 8
+    await ClockCycles(dut.clk, clocks)
+    dut.uio_in.value = RUN
+    await ClockCycles(dut.clk, 12)
+
+
+async def run_setup(dut, r, g):
+    await config(dut, g); await clear(dut, g)
+    w = [r.randint(-128, 127) for _ in range(1024)]; await stream(dut, LOADW, w)
+    for b in w: g.loadw(b)
+
+
+@cocotb.test()
+async def run_match(dut):
+    """RUN for random lengths: one byte slot per four clocks begun."""
+    await reset(dut); r = random.Random(SEED + 30); g = GoldenEngine(); await run_setup(dut, r, g)
+    for it in range(12 * N):
+        g.pairs = r.randint(0, 3); await config(dut, g); await clear(dut, g, r.randint(0, 255))
+        key, n = r.randint(0, 255), r.randint(1, 700); await run_cmd(dut, key, n)
+        for _ in range((n + 3) // 4): g.run(key)
+        await check_lanes(dut, g, (it, n))
+
+
+@cocotb.test()
+async def too_fast(dut):
+    """Bytes three clocks apart lose some, and the flag says so; CLEAR clears it."""
+    await reset(dut); g = GoldenEngine(); await config(dut, g); await clear(dut, g)
+    for _ in range(12):
+        dut.ui_in.value = 1; dut.uio_in.value = MAC | 8; await ClockCycles(dut.clk, 1)
+        dut.uio_in.value = MAC; await ClockCycles(dut.clk, 1)
+    await ClockCycles(dut.clk, 10); assert flag(dut) == 1
+    await clear(dut, g); await op(dut, NOP); assert flag(dut) == 0
+
+
+# ---- a real layer -------------------------------------------------------------
+def layer():
+    v = json.load(open(Path(__file__).parent / "vectors/v5p2_layer0.json")); P = [p["ops"] for p in v["pixels"]]
+    W = [[w for w, _ in p[:27]] + [p[-1][0]] for p in P[:16]]; X = [[a for _, a in p[:27]] + [1] for p in P]
+    c = v["cfg_bytes"]; g = GoldenPe(); g.m0 = c[0] | c[1] << 8; g.n = c[2] & 31; g.act = c[2] >> 5 & 1
+    g.zp, g.qmin, g.qmax = ((b ^ 128) - 128 for b in c[3:6]); g.q3, g.q6 = c[6:8]; g.mhs = c[8] | c[9] << 8; g.nhs = c[10]
+    return W, X, g
+
+
+async def layer_setup(dut, gate_at=None):
+    """8 filters of the v5.2 SAR detector's first layer in SRAM, 27 terms + bias each."""
+    W, X, c = layer(); g = GoldenEngine(c); await reset(dut); await config(dut, g); await clear(dut, g)
+    w = [W[f][k] for k in range(28) for f in range(8)]
+    await stream(dut, LOADW, w)
+    for b in w: g.loadw(b)
+    return g, X
+
+
+@cocotb.test()
+async def real_layer(dut):
+    """8 filters x 8 patches = 1,792 MACs, bit-exact, and the time it takes."""
+    g, X = await layer_setup(dut); t = [0, 0]; now = lambda: cocotb.utils.get_sim_time("ns") / 10
+    for p in range(8):
+        a = now(); await clear(dut, g); await stream(dut, MAC, X[p]); b = now()
+        for v in X[p]: g.mac(v)
+        for _ in range(8):
+            await op(dut, EMIT); assert await result(dut) == g.emit()
+        t[0] += b - a; t[1] += now() - b
+    dut._log.info(f"REAL clocks: {t[0]:.0f} streaming, {t[1]:.0f} results, {(t[0] + t[1]) / 1792:.2f} per MAC")
+
+
+@cocotb.test()
+async def load_layer(dut):
+    """The set-up of real_layer alone, to subtract from its energy."""
+    await layer_setup(dut)
+
+
+@cocotb.test()
+async def run_long(dut):
+    """20,000 clocks of RUN for power."""
+    await reset(dut); r = random.Random(5); g = GoldenEngine(); await run_setup(dut, r, g); await clear(dut, g)
+    await run_cmd(dut, 0xA5, 20000)
+    for _ in range(5000): g.run(0xA5)
+    await check_lanes(dut, g, "long")
+
+
+@cocotb.test()
+async def idle(dut):
+    await reset(dut); await op(dut, NOP); await ClockCycles(dut.clk, 20000)
+
+
+@cocotb.test()
+async def sift(dut):
+    """Eight lanes that all miss: GEMIT against eight EMITs."""
+    await reset(dut); g = GoldenEngine(); g.cfg.n = 5; await config(dut, g); await clear(dut, g)
+    await stream(dut, LOADW, [-5] * 8); await clear(dut, g); await stream(dut, MAC, [9])
+    a = await op(dut, GEMIT); assert flag(dut) == 0
+    b = sum([await op(dut, EMIT) for _ in range(8)])
+    dut._log.info(f"SIFT clocks to done: GEMIT {a}, 8 x EMIT {b}")

@@ -13,17 +13,36 @@
 
   "//": "PL_TARGET_DENSITY_PCT - You can increase this if Global Placement fails with error GPL-0302.",
   "//": "Users have reported that values up to 80 worked well for them.",
-  "PL_TARGET_DENSITY_PCT": 80,
+  "PL_TARGET_DENSITY_PCT": 60,
 
   "//": "Smallest netlist: the default (DELAY 4) costs about 25% more cell area here.",
   "SYNTH_STRATEGY": "AREA 2",
 
-  "//": "ABC recipe found by random search on this netlist: about 4% smaller than AREA 2 alone.",
-  "SYNTH_ABC_STRATEGY_SCRIPT": "dir::pe.abc",
-
   "//": "Latch banks need one multicycle statement; see the files.",
   "PNR_SDC_FILE": "dir::pe_pnr.sdc",
   "SIGNOFF_SDC_FILE": "dir::pe.sdc",
+
+  "//": "IHP SRAM macro, powered by the ExtendPowerStripes step in librelane_plugin_sram_pdn.py.",
+  "meta": {"flow": "Classic", "substituting_steps": {"+OpenROAD.GeneratePDN": "Project.ExtendPowerStripes"}},
+  "MACROS": {
+    "RM_IHPSG13_1P_512x16_c2_bm_bist": {
+      "instances": {"sram": {"location": [3.36, 3.78], "orientation": "FS"}},
+      "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_512x16_c2_bm_bist.gds"],
+      "lef": ["dir::RM_IHPSG13_1P_512x16_c2_bm_bist.lef"],
+      "lib": {
+        "*_typ_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_512x16_c2_bm_bist_typ_1p20V_25C.lib"],
+        "*_fast_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_512x16_c2_bm_bist_fast_1p32V_m55C.lib"],
+        "*_slow_*": ["pdk_dir::libs.ref/sg13cmos5l_sram/lib/RM_IHPSG13_1P_512x16_c2_bm_bist_slow_1p08V_125C.lib"]
+      }
+    }
+  },
+  "PDN_MACRO_CONNECTIONS": ["sram VPWR VGND VDD! VSS!", "sram VPWR VGND VDDARRAY! VSS!"],
+  "PDN_CFG": "dir::pdn_cfg.tcl",
+  "EXTEND_STRIPES_SRAM_ARRAY_EVERY_OTHER": true,
+  "ERROR_ON_PDN_VIOLATIONS": 0,
+  "ERROR_ON_ILLEGAL_OVERLAPS": 0,
+  "//": "Magic reports the SRAM's foundry-waived bit cells; the precheck runs KLayout DRC.",
+  "RUN_MAGIC_DRC": 0,
 
   "//": "Clock-gate every enabled register of 6 bits or more. Saves area (no hold muxes) and most of the clock power.",
   "SYNTH_CLOCKGATE_POSEDGE_ICG": "sg13cmos5l_lgcp_1/GATE/CLK/GCLK",
@@ -37,8 +56,11 @@
   "CLOCK_PERIOD": 20,
 
   "//": "Hold slack margin - Increase them in case you are getting hold violations.",
-  "PL_RESIZER_HOLD_SLACK_MARGIN": 0.03,
-  "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.03,
+  "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
+  "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.08,
+  "//": "Keep the SRAM pins inside its library's slew and load limits.",
+  "DESIGN_REPAIR_MAX_SLEW_PCT": 50,
+  "DESIGN_REPAIR_MAX_CAP_PCT": 50,
   "PL_RESIZER_SETUP_SLACK_MARGIN": 0,
   "GRT_RESIZER_SETUP_SLACK_MARGIN": 0,
 
@@ -77,8 +99,11 @@
   "IO_PIN_H_LENGTH": 2,
   "IO_PIN_V_LENGTH": 2,
 
-  "PDN_VPITCH": 50.0,
+  "//": "Stripes matched to the SRAM's power columns; see README of TinyTapeout/ttihp-cmos5l-sram-example.",
+  "PDN_VPITCH": 44.96,
   "PDN_VWIDTH": 2.1,
+  "PDN_VSPACING": 3.52,
+  "PDN_VOFFSET": 6.15,
 
   "//": "Clock",
   "RUN_CTS": 1,

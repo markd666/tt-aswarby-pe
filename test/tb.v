@@ -22,8 +22,8 @@ module tb ();
   wire [7:0] uo_out;
   wire [7:0] uio_out;
   wire [7:0] uio_oe;
-  // Replace tt_um_aswarby_pe with your module name:
-  tt_um_aswarby_pe user_project (
+  // Replace tt_um_aswarby_engine with your module name:
+  tt_um_aswarby_engine user_project (
 
       .ui_in  (ui_in),    // Dedicated inputs
       .uo_out (uo_out),   // Dedicated outputs

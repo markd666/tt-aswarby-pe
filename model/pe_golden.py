@@ -18,7 +18,7 @@ final clamp are |r| <~ 128, where that relative error is an absolute error of
 ~0.002 LSB.  Q31 buys nothing once the output domain is int8.
 
 Config register file (LOAD_CFG auto-increment order — shared with RTL):
-    0: M0[7:0]      1: M0[15:8]     2: blk<<6 | act_sel<<5 | n[4:0]
+    0: M0[7:0]      1: M0[15:8]     2: pairs<<6 | act_sel<<5 | n[4:0]
     3: ZP           4: QMIN         5: QMAX
     6: Q3 (u8)      7: Q6 (u8)      8: MHS[7:0]
     9: MHS[15:8]   10: NHS[4:0]
@@ -152,74 +152,75 @@ class GoldenPe:
         return clamp(y, -128, 127)
 
 
-class GoldenPeBlock:
-    """Block mode (config byte 2, bit 6): a 2x2 kernel, two weights by two data
-    bytes, on four accumulators. Built from GoldenPe, whose arithmetic it shares.
+class GoldenEngine:
+    """The v3 chip: 1 KB of weights and up to eight lanes, each a GoldenPe.
 
-    `row` picks the weight, `col` the data byte; lane = 2 * col + row.
-      load_w  writes weight[row], then row toggles
-      mac     adds weight[0] * a and weight[1] * a to lanes (col, 0) and (col, 1),
-              then col toggles
-      emit    outputs lane (col, row), then steps lane 0, 1, 2, 3, 0, ...
-      clear   zeroes all four accumulators, the shared overflow flag, row and col
-    So LOADW, LOADW, MAC, MAC does four MACs in four strobes.
+      loadw   writes a weight byte at `ba` and steps it
+      mac     multiplies one data byte by the next 2 * (pairs+1) weights, one per lane
+      clear   zeroes the lanes, the flag and the lane pointer; ba = 4 * base
+      emit    requantises lane `lane`, then steps it; wraps after the last lane in use
+      gemit   the same for the next lane with acc >= 0 -> result, or None at the end
+      peek    reads back the SRAM byte at ba and steps it
+      run     one byte slot of RUN: the data byte is key XOR the low byte of lane 0
     """
 
-    def __init__(self, cfg=None):
-        self.lanes = [GoldenPe() for _ in range(4)]
-        for lane in self.lanes:
-            if cfg is not None:
-                lane.__dict__.update(cfg.__dict__)
-            lane.clear()
-        self.w = [0, 0]
-        self.row = self.col = 0
+    def __init__(self, cfg=None, pairs=3):
+        self.mem = [0] * 1024
+        self.cfg, self.pairs = cfg or GoldenPe(), pairs
+        self.clear(0)
+
+    def clear(self, base):
+        self.lanes = [GoldenPe() for _ in range(8)]
+        self.lane, self.ba = 0, 4 * (base & 0xFF)
+
+    @property
+    def n(self):
+        return 2 * (self.pairs + 1)
 
     @property
     def ovf(self):
-        return int(any(lane.ovf for lane in self.lanes))
+        return int(any(l.ovf for l in self.lanes))
 
     @property
     def acc(self):
-        """The accumulator on the readback port."""
-        return self.lanes[2 * self.col + self.row].acc
+        return self.lanes[self.lane].acc
 
-    def load_w(self, data_s8):
-        self.w[self.row] = data_s8
-        self.row ^= 1
+    def loadw(self, b):
+        self.mem[self.ba] = b & 0xFF
+        self.ba = (self.ba + 1) % 1024
 
-    def mac(self, data_s8):
-        for k in (0, 1):
-            lane = self.lanes[2 * self.col + k]
-            lane.load_w(self.w[k])
-            lane.mac(data_s8)
-        self.col ^= 1
+    def peek(self):
+        v = self.mem[self.ba]
+        self.ba = (self.ba + 1) % 1024
+        return (v ^ 128) - 128
 
-    def clear(self):
-        for lane in self.lanes:
-            lane.clear()
-        self.row = self.col = 0
+    def mac(self, a):
+        """The address moves in pairs, so ba should be even."""
+        for k in range(self.n):
+            w = self.mem[(self.ba & ~1) + k & 1023]
+            self.lanes[k].load_w((w ^ 128) - 128)
+            self.lanes[k].mac(a)
+        self.ba = (self.ba + self.n) % 1024
+
+    def run(self, key):
+        x = (key ^ self.lanes[0].acc) & 0xFF
+        self.mac((x ^ 128) - 128)
 
     def cfg_bytes(self):
-        b = self.lanes[0].cfg_bytes()
-        b[2] |= 1 << 6
+        b = self.cfg.cfg_bytes()
+        b[2] |= self.pairs << 6
         return b
 
     def emit(self):
-        out = self.lanes[2 * self.col + self.row].emit()
-        self.col ^= self.row
-        self.row ^= 1
-        return out
+        g = GoldenPe()
+        g.__dict__.update(self.cfg.__dict__)
+        g.acc = self.lanes[self.lane].acc
+        self.lane = (self.lane + 1) % self.n
+        return g.emit()
 
-    def gemit(self, thr_s8):
-        """Gated EMIT: first result >= threshold, or the last lane's. -> (result, hit)"""
-        while True:
-            end = self.row & self.col
-            out = self.emit()
-            if out >= thr_s8 or end:
-                return out, int(out >= thr_s8)
-
-    def run(self, key_s8):
-        """One pass of RUN: a MAC whose data byte is the key XOR the low byte of
-        row 0 in the other column."""
-        x = (key_s8 ^ self.lanes[2 * (self.col ^ 1)].acc) & 0xFF
-        self.mac((x ^ 128) - 128)
+    def gemit(self):
+        while self.acc < 0:
+            self.lane = (self.lane + 1) % self.n
+            if self.lane == 0:
+                return None
+        return self.emit()

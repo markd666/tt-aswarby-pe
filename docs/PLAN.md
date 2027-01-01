@@ -290,3 +290,31 @@ Two commands on top of `ttihp27a`, which stays the submission. Same flow and sam
   TT precheck not run.
 - Bug found by test: with strobe dropped mid-RUN the gated clock stopped before `stb_d` cleared,
   and the next command was lost. The clock now also runs while `stb_d` is set.
+
+## v3: weights in SRAM (branch `v3-sram`, `tt_um_aswarby_engine`, 2x2 tiles, 2027-01-01)
+
+One IHP RM_IHPSG13_1P_512x16 macro (1 KB), two multipliers, eight 32-bit lanes, a byte every four clocks.
+Local LibreLane 3.1.0 harden; energy from gate-level VCD at the typical corner, 100 MHz simulated clock.
+Simulated only. CI and TT precheck not run.
+
+| | v2 (`ttihp27a`, block mode) | v3 |
+|---|---|---|
+| Tiles | 1x1 | 2x2 |
+| Weights on chip | 2 | 1,024 |
+| MACs per byte on the pins | 1 | 8 |
+| Clocks per MAC, real SAR layer, results included | 10.0 | 1.80 (streaming alone 0.54) |
+| Energy per MAC, same | 37 pJ | 34 pJ (weight loading excluded: 8 nJ, once) |
+| Idle power at 100 MHz | 0.040 mW | 0.042 mW |
+| Gate, all lanes miss | 106 clocks for 4 results | 13 clocks for 8 |
+| Setup slack at 20 ns, slow corner | +2.68 ns | +2.85 ns |
+
+Cells 46,298 um^2 + macro 45,309 um^2 = 56.9% full. DRC (the precheck's KLayout deck), LVS, antenna, slew, load, setup
+and hold 0; both supplies fully connected. 23 RTL jobs and 14 gate-level jobs pass.
+
+- EMIT is now the bottleneck: 282 of 404 clocks per patch with 27 inputs. Two multiplier bits per clock
+  (two chained adders) would about halve the serial part. Layers with more inputs are less affected.
+- LibreLane 3.1.0 (TT since 23 Dec 2026) calls the stripes over the macro's VDD!/VDDARRAY! gap a short and stops; TT's own
+  example fails the same way locally. The GDS has no Metal4 or Via3 there, so `src/` carries the macro's LEF without
+  those 16 blockages and the check still runs on everything else.
+- The power scheme is TT's, and is not silicon-proven on CMOS5L.
+- Found by test: done never rose with fewer than eight lanes, and a strobe waiting behind a stream saw the stream's done.

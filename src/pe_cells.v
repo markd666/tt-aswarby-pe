@@ -69,3 +69,21 @@ module pe_latch #(
 `endif
   assign q = s ^ INIT;
 endmodule
+
+// One named driver per bit, for the SRAM's widely spaced data pins: the resizer
+// otherwise leaves their edges slower than the macro's library covers.
+module pe_drive #(
+    parameter W = 8
+) (
+    input  wire [W-1:0] a,
+    output wire [W-1:0] x
+);
+`ifdef SCL_sg13cmos5l_stdcell
+  genvar i;
+  generate for (i = 0; i < W; i = i + 1) begin : b
+    (* keep *) sg13cmos5l_buf_4 u_b (.A(a[i]), .X(x[i]));
+  end endgenerate
+`else
+  assign x = a;
+`endif
+endmodule

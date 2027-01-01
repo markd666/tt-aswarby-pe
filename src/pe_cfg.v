@@ -3,7 +3,7 @@
  * Byte layout: GoldenPe.cfg_bytes() in model/pe_golden.py.
  *
  * Every byte is a latch bank with its own write pulse, sent while the host still
- * holds ui_in. Byte 2 bit 6 selects block mode. QMIN/QMAX (clamp) and Q3/Q6 (hard-swish)
+ * holds ui_in. Byte 2 bits 7:6 set the lanes: 2 * (pairs+1). QMIN/QMAX (clamp) and Q3/Q6 (hard-swish)
  * are never needed together, so they share storage: byte 2 carries the
  * activation select and decides which pair is kept.
  *
@@ -28,7 +28,7 @@ module pe_cfg (
     output wire [7:0]  hi,        // QMAX, or Q6 for hard-swish
     output wire [15:0] mhs,
     output wire [4:0]  nhs,
-    output wire        blk
+    output wire [1:0]  pairs
 );
   wire [8:0] g;
   pe_pulse g0 (.clk(clk), .on(on), .sel(w & ptr == 4'd0), .g(g[0]));
@@ -43,7 +43,7 @@ module pe_cfg (
 
   pe_latch #(8, 8'h00) l0 (.g(g[0]), .rst_n(rst_n), .d(data), .q(m0[7:0]));
   pe_latch #(8, 8'h40) l1 (.g(g[1]), .rst_n(rst_n), .d(data), .q(m0[15:8]));
-  pe_latch #(7, 7'h00) l2 (.g(g[2]), .rst_n(rst_n), .d(data[6:0]), .q({blk, act, n}));
+  pe_latch #(8, 8'h00) l2 (.g(g[2]), .rst_n(rst_n), .d(data), .q({pairs, act, n}));
   pe_latch #(8, 8'h00) l3 (.g(g[3]), .rst_n(rst_n), .d(data), .q(zp));
   pe_latch #(8, 8'h80) l4 (.g(g[4]), .rst_n(rst_n), .d(data), .q(lo));
   pe_latch #(8, 8'h7F) l5 (.g(g[5]), .rst_n(rst_n), .d(data), .q(hi));

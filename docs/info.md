@@ -1,86 +1,54 @@
-# INT8 PE: MAC + requantize + activation
+# INT8 compute-in-stream engine with 1 KB of weights on chip
 
 ## How it works
 
-A byte-serial, weight-stationary **INT8 processing element** — the compute
-primitive of a quantized neural-network accelerator, and the successor to the
-`tt-aswarby-mac` GF180 design (GF26B shuttle). v2 extends the proven MAC core
-with the full post-accumulation stage of real INT8 inference: fixed-point
-requantization and fused activations (ReLU / ReLU6 as programmable clamp
-bounds, Hard-Swish as a dedicated fixed-point datapath).
+The chip holds up to 1,024 INT8 weights in an IHP SRAM macro (512 x 16). Each data byte is sent
+once and multiplied by 2, 4, 6 or 8 stored weights, two per clock, on as many saturating 32-bit
+accumulators (lanes). With eight lanes that is eight MACs per byte on the pins. Results are
+requantised to INT8 (Q15 multiplier and shift, round half away from zero) and go through a clamp
+(ReLU, ReLU6) or Hard-Swish, exactly as in `tt_um_aswarby_pe`.
 
-The datapath follows the TFLite integer-inference scheme with one documented
-deviation: the requantize scale multiplier is **Q15** (16-bit mantissa) rather
-than TFLite's Q31, because the int8 output clamp makes the extra mantissa
-precision unobservable (cross-checked bit-level against a verbatim port of the
-gemmlowp reference kernels: >=97.9% exact, never more than 1 LSB apart).
+| cmd | name | `ui_in` | operation |
+|-----|------|---------|-----------|
+| 0 | NOP | | |
+| 1 | LOADW | weight | write to SRAM, address + 1 |
+| 2 | MAC | data | data x the next 2, 4, 6 or 8 weights, one per lane |
+| 3 | CLEAR | base | zero the lanes, flag and lane pointer; weight address = 4 x base |
+| 4 | LOAD_CFG | config | next of eleven config bytes |
+| 5 | EMIT | 0 or 1 | 0: requantised result of the next lane. 1: read back the next SRAM byte |
+| 6 | GEMIT | | result of the next lane whose accumulator is not negative |
+| 7 | RUN | key | repeat MAC while strobe is high, for power and speed tests |
 
-Commands are issued byte-serially over a strobe handshake (one strobe edge =
-one operation), 3-bit command on `uio[2:0]`:
+**Strobe.** Set `ui_in` and the command, raise STROBE, wait for DONE (`uio[6]`), drop STROBE.
+LOADW and MAC can be streamed instead: one byte every four clocks, strobe high for two and low
+for two, without looking at DONE. STROBE may be asynchronous. A strobe that comes too early
+sets the flag on `uio[7]`, as does accumulator saturation.
 
-| cmd | operation |
-|-----|-----------|
-| 000 | NOP |
-| 001 | LOAD_W — load the stationary INT8 weight from `ui_in` |
-| 010 | MAC — acc += weight × activation (`ui_in`), saturating INT32 |
-| 011 | CLEAR — zero the accumulator + sticky overflow flag |
-| 100 | LOAD_CFG — write config registers (auto-incrementing pointer) |
-| 101 | EMIT — requantize the accumulator to INT8 + apply activation |
-| 110 | GEMIT — gated EMIT, signed threshold on `ui_in` |
-| 111 | RUN — repeat block-mode MACs while strobe is high |
+**Weights** are stored in the order they are used: for each data byte, one weight per lane.
+CLEAR goes back to any multiple of four, so several weight sets can be resident.
 
-**Block mode** (config byte 2, bit 6) is a 2x2 kernel: two weights by two data bytes on
-four accumulators. LOAD_W, LOAD_W, MAC, MAC performs four MACs in four strobes instead of
-eight. LOAD_W fills weight 0 then 1; each MAC applies both weights to one data byte, and
-successive MACs alternate between the two data columns. EMIT returns (w0,x0), (w1,x0),
-(w0,x1), (w1,x1) in turn and then starts over; readback shows the accumulator the next EMIT
-will use. CLEAR zeroes all four and restarts the order; the weights stay. The overflow flag
-is shared. With the bit at 0 the chip behaves exactly as described above.
+**Detection gate.** To keep only results above a threshold, start each accumulator at minus the
+threshold (a bias weight) and set ZP to the threshold's output value. GEMIT then passes over
+lanes below it at one clock each, before any requantisation. After GEMIT `uio[7]` is 1 for a
+result and 0 when no lane is left.
 
-**GEMIT** reports only results at or above the threshold on `ui_in`. In block mode one command
-works through the lanes and stops at the first hit, or after the last lane. While the result
-is on show `uio[7]` is the hit flag and any `rd_sel` other than 0 reads the lane pointer,
-which is one past the lane reported. Repeat until the pointer is back at 0. A full scan can
-take about 500 clocks with Hard-Swish.
+**Readback.** With `uio[5:4]` = 0 to 3 `uo_out` shows a byte of the next lane's accumulator. After
+EMIT or GEMIT it shows the result at 0, and the lane pointer (one past the lane reported) at 1 to 3.
 
-**RUN** is for power and speed measurements. Load two weights in block mode, put a key on
-`ui_in` and hold strobe: the chip does two MACs every three clocks with no host activity, and
-never raises DONE. The data byte is the key XOR the low byte of an accumulator, so the result is
-exactly predictable: ceil(clocks / 3) passes of `GoldenPeBlock.run`. Hold the command and key for
-four clocks after dropping strobe.
+**Config bytes:** M0 low, M0 high, {pairs[1:0], act, n[4:0]}, ZP, QMIN, QMAX, Q3, Q6, MHS low,
+MHS high, NHS. Lanes in use = 2 x (pairs + 1). Load all eleven.
 
-Load all eleven config bytes before using the PE: storage is shared between the two
-activation kinds, and byte 2 decides which pair is kept.
+**RUN** makes its own data: the key XOR the low byte of lane 0. One byte slot takes four clocks, and
+`GoldenEngine.run` predicts the result exactly.
 
-One 35-bit adder and one working register do all the arithmetic. A MAC takes 3
-clocks from strobe to `done`, 4 in block mode. EMIT multiplies one bit per clock, LSB first, while
-the working register shifts right, so the scaling shift needs no extra hardware;
-a sticky bit supplies exact round-half-away-from-zero. EMIT takes 21 + n clocks for the
-clamp activations and at most 123 with Hard-Swish (2.5 us at 50 MHz).
-
-**Handshake:** set `ui_in` and the command, raise STROBE, wait for DONE
-(`uio[6]`), then drop STROBE. STROBE is synchronised on chip and may be
-asynchronous to `clk`. DONE stays high until STROBE falls, so a slow host cannot
-miss it. After EMIT the result stays on `uo_out` until the next command.
-`uio[7]` is a sticky saturation flag. The accumulator is readable byte-by-byte via
-`uio[5:4]`.
-
-The arithmetic contract is frozen in `model/pe_golden.py` (pure-Python golden
-model, the single source of truth for both the cocotb testbench and the
-host-side configuration helpers).
+The arithmetic contract is `model/pe_golden.py`.
 
 ## How to test
 
-Run the cocotb testbench in `test/` (`make -C test`) — it drives the full
-command set against the golden model, including exhaustive INT32 saturation
-sweeps in both directions and randomized MAC/requantize sequences.
-
-On the demoboard: enable the project, then strobe commands per the table
-above. Quick smoke test: LOAD_W 3, MAC 5, then read the accumulator back
-LSB-first with `rd_sel` 0→3 — expect 15. A full real-layer demo (weights and
-quantization parameters exported from a deployed INT8 YOLO model) lives in
-the repo's vector-replay tooling.
+`make -C test` runs the suite against the golden model, including a real layer of a SAR ship
+detector. On the demoboard, first check the memory: CLEAR 0, LOADW a pattern, CLEAR 0, then EMIT
+with `ui_in` = 1 reads it back. Then load weights 1 to 8, CLEAR 0, MAC 3, and EMIT each lane.
 
 ## External hardware
 
-None — fully digital, drivable from the demoboard's RP2040 MicroPython SDK.
+None.
