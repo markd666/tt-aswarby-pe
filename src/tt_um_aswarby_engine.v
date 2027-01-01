@@ -13,8 +13,8 @@
  * A pair starts every clock and a byte every four, so a byte never waits. Strobe may
  * be high for two clocks and low for two; done need not be watched while streaming.
  *
- * EMIT requantises one lane and steps to the next, in 7 + ceil(n/4) clocks with a clamp:
- *   T = acc * M0 >> (15+n), four multiplier bits or shifts per clock,
+ * EMIT requantises one lane and steps to the next, in 11 + ceil(n/2) clocks with a clamp:
+ *   T = acc * M0 >> (15+n), two multiplier bits or shifts per clock,
  *   q = clamp8(T + ZP), then clamp(QMIN, QMAX) or:
  *   (hard-swish)  T = |u| * v ; T = T * MHS >> (15+NHS) ; +ZP ; clamp8
  * LSB first with T shifting right. T keeps one fraction bit (the rounding half) and
@@ -185,17 +185,17 @@ module tt_um_aswarby_engine (
 
   // ---- step control ----------------------------------------------------------
   // A scaling pass is a chain of identical steps, add a multiple and shift right by
-  // one, done up to four to the clock. cnt counts steps. REQ multiplies in steps 0-15,
+  // one, done up to two to the clock. cnt counts steps. REQ multiplies in steps 0-15,
   // shifts n more and adds the zero point (`fin`). HSW multiplies in steps -14 to 1 and
-  // shifts to 16+NHS; MUL is the 8 steps before that. Every pass starts with four full
-  // groups, so `quad` and `fin` are worked out a clock ahead and the adders start early.
+  // shifts to 16+NHS; MUL is the 8 steps before that. Every pass starts with eight full
+  // pairs, so `quad` and `fin` are worked out a clock ahead and the adders start early.
   wire [4:0] sh   = (state == HSW) ? nhs : n;
   wire [5:0] left = {sh[4], ~sh[4], sh[3:0]} - cnt;          // 16 + sh - cnt
   wire       t_on = (state == REQ) | (state == MUL) | (state == HSW);
-  reg        quad, fin;                                      // four steps or more to go ; none
-  wire [2:0] k    = quad ? 3'd4 : {1'b0, left[1:0]};
-  wire [3:0] mbit = (state == REQ) ? m0[{cnt[3:2], 2'b00} +: 4] & {4{cnt[5:4] == 2'b00}}
-                                   : t[3:0] & {4{(state == MUL) | (cnt[5:4] == 2'b11)}};
+  reg        quad, fin;                                      // two steps or more to go ; none
+  wire [2:0] k    = quad ? 3'd2 : {2'b00, left[0]};
+  wire [1:0] mbit = (state == REQ) ? m0[{cnt[3:1], 1'b0} +: 2] & {2{cnt[5:4] == 2'b00}}
+                                   : t[1:0] & {2{(state == MUL) | (cnt[5:4] == 2'b11) | (cnt[5:1] == 5'd0)}};
 
   // ---- activation: one adder, one comparator, one mux for both kinds ---------
   //   clamp       lo = QMIN, hi = QMAX : r = clamp(q, lo, hi)
@@ -243,14 +243,12 @@ module tt_um_aswarby_engine (
   end
   wire [34:0] s_i = s & {35{t_on}};              // MAC sums stop here, the other rows stay still
   wire [34:0] tx = v2 ? {{17{p0[15]}}, p0, 2'b00} : t_on ? {t[33], t} : 35'd0;
-  wire [34:0] s, s_1, s_2, s_3;
+  wire [34:0] s, s_1;
   pe_add #(35) i_s0 (.a(tx),                   .b(b),                       .s(s));
   pe_add #(35) i_s1 (.a({s_i[34], s_i[34:1]}),  .b(mcand & {35{mbit[1]}}),   .s(s_1));
-  pe_add #(35) i_s2 (.a({s_1[34], s_1[34:1]}), .b(mcand & {35{mbit[2]}}),   .s(s_2));
-  pe_add #(35) i_s3 (.a({s_2[34], s_2[34:1]}), .b(mcand & {35{mbit[3]}}),   .s(s_3));
   // t after k steps, and the bits that fell off on the way
-  wire [33:0] t_k  = quad ? s_3[34:1] : (k[1] & k[0]) ? s_2[34:1] : k[1] ? s_1[34:1] : s[34:1];
-  wire        st_k = s[0] | ((quad | k[1]) & s_1[0]) | ((quad | (k[1] & k[0])) & s_2[0]) | (quad & s_3[0]);
+  wire [33:0] t_k  = quad ? s_1[34:1] : s[34:1];
+  wire        st_k = s[0] | (quad & s_1[0]);
   wire       ovf_q   = (t[33:7] != {27{t[33]}});
   wire [7:0] t8      = (ovf_q ? {t[33], {7{~t[33]}}} : t[7:0]);
 
@@ -292,8 +290,8 @@ module tt_um_aswarby_engine (
       quad <= 1'b1;
       fin  <= 1'b0;
       if (((state == REQ) | (state == HSW)) & ~fin) begin
-        quad <= quad & (|left[5:3]);                 // left >= 8
-        fin  <= ~quad | (left == 6'd4);
+        quad <= quad & (|left[5:2]);                 // left >= 4
+        fin  <= ~quad | (left == 6'd2);
       end
       if (fin_e | (state == SCAN & c_gem & acc[31])) lane <= last ? 3'd0 : lane + 3'd1;
       if ((v3 & ((t[33] ^ t[32]) | (t2[32] ^ t2[31]))) | lost) ovf <= 1'b1;
@@ -359,8 +357,8 @@ module tt_um_aswarby_engine (
 
         MUL: begin
           t   <= t_k;
-          cnt <= cnt + 6'd4;
-          if (cnt[2]) state <= HSW;                    // cnt == 46
+          cnt <= cnt + 6'd2;
+          if (cnt[4]) state <= HSW;                    // cnt == 48
         end
 
         HSW: begin

@@ -318,3 +318,27 @@ and hold 0; both supplies fully connected. 23 RTL jobs and 14 gate-level jobs pa
   those 16 blockages and the check still runs on everything else.
 - The power scheme is TT's, and is not silicon-proven on CMOS5L.
 - Found by test: done never rose with fewer than eight lanes, and a strobe waiting behind a stream saw the stream's done.
+
+## v3 with faster results (branch `v3-fast`, 2027-01-01)
+
+Two scaling steps per clock through two chained adders, and results read by counting clocks. Same pins,
+commands, config and arithmetic. Same flow and caveats: simulated only. Not pushed; CI and TT precheck not run.
+
+| | `v3-sram` | 2 steps (chosen) | 4 steps |
+|---|---|---|---|
+| Results, real layer (8 patches of 8) | 2,256 clocks | 1,040 | 720 |
+| Clocks per MAC, results included | 1.80 | 1.12 | 0.95 |
+| Cell area | 46,298 um^2 | 50,562 | 55,965 |
+| Core used, macro included | 72.3% | 75.7% | 79.9% |
+| Setup slack at 20 ns, slow corner | +2.85 ns | +1.98 ns | -1.02 ns, fails |
+| Energy, whole layer with weight loading | 68.5 nJ (38 pJ/MAC) | 71.0 nJ (40 pJ/MAC) | - |
+
+Checks on the chosen layout: 29 RTL and 16 gate-level jobs pass; precheck's KLayout deck, LVS, antenna, slew,
+load, setup and hold 0.
+
+- The four-step version was laid out seven ways. It either missed setup, broke slew limits or did not route.
+- `quad` and `fin` are registered a clock ahead; as logic they put a subtraction in front of the adders.
+- The rounding half uses the accumulator's sign and the clamped values bypass the adder. Otherwise the sign of t
+  reaches the carry chain through paths that never matter but that timing analysis must count.
+- The second adder's input is held at 0 outside scaling. Without that (four steps) estimated power was 7.2 against 4.5 mW.
+- Found by test: the two-step hard-swish pass dropped its last two multiplier bits.

@@ -49,7 +49,7 @@ async def stream(dut, cmd, data):
         await ClockCycles(dut.clk, 2)
 
 
-STEPS = 4      # scaling steps per clock
+STEPS = 2      # scaling steps per clock
 
 
 def emit_clocks(g):

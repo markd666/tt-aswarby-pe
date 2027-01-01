@@ -24,6 +24,11 @@ LOADW and MAC can be streamed instead: one byte every four clocks, strobe high f
 for two, without looking at DONE. STROBE may be asynchronous. A strobe that comes too early
 sets the flag on `uio[7]`, as does accumulator saturation.
 
+**Timed results.** EMIT takes a fixed number of clocks from accepting the strobe to DONE, so results can
+also be read by counting: L = 11 + ceil(n/2) with a clamp, 32 + ceil(n/2) + ceil(nhs/2) with hard-swish.
+Strobe once every L + 1 clocks and read each byte just before the next result starts. Leave three
+clocks after the last streamed byte. `emit_burst` in `test/test.py` does exactly this.
+
 **Weights** are stored in the order they are used: for each data byte, one weight per lane.
 CLEAR goes back to any multiple of four, so several weight sets can be resident.
 
