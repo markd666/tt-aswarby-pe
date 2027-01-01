@@ -13,8 +13,8 @@
  * A pair starts every clock and a byte every four, so a byte never waits. Strobe may
  * be high for two clocks and low for two; done need not be watched while streaming.
  *
- * EMIT requantises one lane, serially, and steps to the next:
- *   T = acc * M0 >> (15+n), one multiplier bit per clock,
+ * EMIT requantises one lane and steps to the next, in 7 + ceil(n/4) clocks with a clamp:
+ *   T = acc * M0 >> (15+n), four multiplier bits or shifts per clock,
  *   q = clamp8(T + ZP), then clamp(QMIN, QMAX) or:
  *   (hard-swish)  T = |u| * v ; T = T * MHS >> (15+NHS) ; +ZP ; clamp8
  * LSB first with T shifting right. T keeps one fraction bit (the rounding half) and
@@ -184,14 +184,18 @@ module tt_um_aswarby_engine (
   reg               ovf, done, show, hit;
 
   // ---- step control ----------------------------------------------------------
-  // A scaling pass multiplies for 16 steps, shifts, and ends by adding the zero
-  // point: `en` uses this multiplier bit, `fin` is the final step. REQ counts from
-  // 0. HSW counts from -14: 16 multiply steps, then 14+NHS shifts; MUL is the 8
-  // steps before that.
+  // A scaling pass is a chain of identical steps, add a multiple and shift right by
+  // one, done up to four to the clock. cnt counts steps. REQ multiplies in steps 0-15,
+  // shifts n more and adds the zero point (`fin`). HSW multiplies in steps -14 to 1 and
+  // shifts to 16+NHS; MUL is the 8 steps before that. Every pass starts with four full
+  // groups, so `quad` and `fin` are worked out a clock ahead and the adders start early.
   wire [4:0] sh   = (state == HSW) ? nhs : n;
-  wire       fin  = (cnt == {sh[4], ~sh[4], sh[3:0]});
-  wire       hmul = (cnt[5:4] == 2'b11) | (cnt[5:1] == 5'd0);
-  wire       en   = (state == REQ) ? (cnt[5:4] == 2'b00) & m0[cnt[3:0]] : hmul;
+  wire [5:0] left = {sh[4], ~sh[4], sh[3:0]} - cnt;          // 16 + sh - cnt
+  wire       t_on = (state == REQ) | (state == MUL) | (state == HSW);
+  reg        quad, fin;                                      // four steps or more to go ; none
+  wire [2:0] k    = quad ? 3'd4 : {1'b0, left[1:0]};
+  wire [3:0] mbit = (state == REQ) ? m0[{cnt[3:2], 2'b00} +: 4] & {4{cnt[5:4] == 2'b00}}
+                                   : t[3:0] & {4{(state == MUL) | (cnt[5:4] == 2'b11)}};
 
   // ---- activation: one adder, one comparator, one mux for both kinds ---------
   //   clamp       lo = QMIN, hi = QMAX : r = clamp(q, lo, hi)
@@ -222,33 +226,31 @@ module tt_um_aswarby_engine (
     if (v2)         t2 <= s2;
     else if (start) t2 <= 33'd0;
 
-  wire t_on = (state == REQ) | (state == MUL) | (state == HSW);
-
   // ---- the adder -------------------------------------------------------------
   wire signed [34:0] acc_b = {acc[31], acc, 2'b00};
-  wire signed [34:0] zp_b  = {{26{zp[7] ^ inv}}, zp ^ {8{inv}}, ~t[33] | sticky};   // + the rounding half
+  // The sign of t is the sign of acc, which holds still (HSW: t >= 0). They differ only if
+  // the product is 0, and then the half makes no difference.
+  wire signed [34:0] zp_b  = {{26{zp[7] ^ inv}}, zp ^ {8{inv}}, ~acc[31] | sticky | (state == HSW)};   // + the rounding half
   wire inv = (state == HSW) & neg;
+  wire [34:0] mcand = (state == REQ) ? acc_b : (state == MUL) ? {19'd0, mag, 8'd0} : {3'd0, mhs, 16'd0};
   reg  signed [34:0] b;
   always @* begin
     case (state)
-      REQ:     b = fin ? zp_b : en ? acc_b : 35'd0;
-      ACT:     b = {18'd0, r & {8{act & neg}}, r, 1'b0};    // the missing 1 * v if u < 0
-      MUL:     b = t[0] ? {19'd0, mag, 8'd0} : 35'd0;
-      HSW:     b = fin ? zp_b : (en & t[0]) ? {3'd0, mhs, 16'd0} : 35'd0;
-      SATY:    b = {26'd0, t8 ^ {8{neg}}, 1'b0};
-      default: b = v2 ? acc_b : 35'd0;
+      REQ, HSW: b = fin ? zp_b : mcand & {35{mbit[0]}};
+      MUL:      b = mcand & {35{mbit[0]}};
+      default:  b = v2 ? acc_b : 35'd0;
     endcase
   end
+  wire [34:0] s_i = s & {35{t_on}};              // MAC sums stop here, the other rows stay still
   wire [34:0] tx = v2 ? {{17{p0[15]}}, p0, 2'b00} : t_on ? {t[33], t} : 35'd0;
-  wire [35:0] c;
-  assign c[0] = 1'b0;
-  wire signed [34:0] s;
-  genvar gi;
-  generate for (gi = 0; gi < 35; gi = gi + 1) begin : fa
-    wire p = tx[gi] ^ b[gi];
-    assign s[gi]   = p ^ c[gi];
-    assign c[gi+1] = p ? c[gi] : b[gi];
-  end endgenerate
+  wire [34:0] s, s_1, s_2, s_3;
+  pe_add #(35) i_s0 (.a(tx),                   .b(b),                       .s(s));
+  pe_add #(35) i_s1 (.a({s_i[34], s_i[34:1]}),  .b(mcand & {35{mbit[1]}}),   .s(s_1));
+  pe_add #(35) i_s2 (.a({s_1[34], s_1[34:1]}), .b(mcand & {35{mbit[2]}}),   .s(s_2));
+  pe_add #(35) i_s3 (.a({s_2[34], s_2[34:1]}), .b(mcand & {35{mbit[3]}}),   .s(s_3));
+  // t after k steps, and the bits that fell off on the way
+  wire [33:0] t_k  = quad ? s_3[34:1] : (k[1] & k[0]) ? s_2[34:1] : k[1] ? s_1[34:1] : s[34:1];
+  wire        st_k = s[0] | ((quad | k[1]) & s_1[0]) | ((quad | (k[1] & k[0])) & s_2[0]) | (quad & s_3[0]);
   wire       ovf_q   = (t[33:7] != {27{t[33]}});
   wire [7:0] t8      = (ovf_q ? {t[33], {7{~t[33]}}} : t[7:0]);
 
@@ -277,6 +279,8 @@ module tt_um_aswarby_engine (
       t      <= 34'd0;
       sticky <= 1'b0;
       cnt    <= 6'd0;
+      quad   <= 1'b1;
+      fin    <= 1'b0;
       ovf    <= 1'b0;
       done   <= 1'b0;
       show   <= 1'b0;
@@ -285,6 +289,12 @@ module tt_um_aswarby_engine (
       hit    <= 1'b0;
     end else begin
       done <= done & stb[1];
+      quad <= 1'b1;
+      fin  <= 1'b0;
+      if (((state == REQ) | (state == HSW)) & ~fin) begin
+        quad <= quad & (|left[5:3]);                 // left >= 8
+        fin  <= ~quad | (left == 6'd4);
+      end
       if (fin_e | (state == SCAN & c_gem & acc[31])) lane <= last ? 3'd0 : lane + 3'd1;
       if ((v3 & ((t[33] ^ t[32]) | (t2[32] ^ t2[31]))) | lost) ovf <= 1'b1;
 
@@ -325,9 +335,9 @@ module tt_um_aswarby_engine (
         end
 
         REQ: begin
-          t      <= s[34:1];
-          sticky <= sticky | s[0];
-          cnt    <= cnt + 6'd1;
+          t      <= t_k;
+          sticky <= sticky | st_k;
+          cnt    <= cnt + {3'd0, k};
           if (fin) begin
             state <= ACT;
             cnt   <= 6'd0;
@@ -336,7 +346,7 @@ module tt_um_aswarby_engine (
 
         ACT: if (!cnt[0]) cnt <= 6'd1;                 // the q latch is open
         else begin
-          t   <= s[34:1];
+          t   <= {18'd0, r & {8{act & neg}}, r};       // with the missing 1 * v if u < 0
           cnt <= act ? 6'd42 : 6'd0;
           if (act) state <= MUL;
           else begin
@@ -348,19 +358,19 @@ module tt_um_aswarby_engine (
         end
 
         MUL: begin
-          t   <= s[34:1];
-          cnt <= cnt + 6'd1;
-          if (cnt[4] & cnt[0]) state <= HSW;           // cnt == 49
+          t   <= t_k;
+          cnt <= cnt + 6'd4;
+          if (cnt[2]) state <= HSW;                    // cnt == 46
         end
 
         HSW: begin
-          t   <= s[34:1];
-          cnt <= cnt + 6'd1;
+          t   <= t_k;
+          cnt <= cnt + {3'd0, k};
           if (fin) state <= SATY;
         end
 
         SATY: begin
-          t     <= s[34:1];
+          t     <= {26'd0, t8 ^ {8{neg}}};
           cnt   <= 6'd0;
           show  <= 1'b1;
           done  <= 1'b1;
@@ -376,6 +386,6 @@ module tt_um_aswarby_engine (
   assign uio_out = {show ? hit : ovf, done, {6{rn}}};    // the low six are inputs; rn saves tie cells
   assign uio_oe  = 8'b1100_0000;
 
-  wire _unused = &{ena, uio_in[7:6], c[35], 1'b0};
+  wire _unused = &{ena, uio_in[7:6], 1'b0};
 
 endmodule

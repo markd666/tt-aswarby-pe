@@ -49,6 +49,36 @@ async def stream(dut, cmd, data):
         await ClockCycles(dut.clk, 2)
 
 
+STEPS = 4      # scaling steps per clock
+
+
+def emit_clocks(g):
+    """Clocks from the one that accepts an EMIT to done."""
+    c = g.cfg
+    up = lambda x: -(-x // STEPS)
+    n = 3 + up(16 + c.n)
+    return n + up(8) + up(30 + c.nhs) + 2 if c.act else n
+
+
+async def emit_burst(dut, g, count):
+    """Results back to back by counting clocks: the next strobe rises while a result is
+    still being worked out, and each byte is read just before the next one starts."""
+    L = emit_clocks(g) + 1; out = []; hi = max(2, L // 2)
+    dut.ui_in.value = 0
+    await ClockCycles(dut.clk, 3)            # the last byte leaves the pipeline
+    async def strobes():
+        for _ in range(count):
+            dut.uio_in.value = EMIT | 8; await ClockCycles(dut.clk, hi)
+            dut.uio_in.value = EMIT; await ClockCycles(dut.clk, L - hi)
+    cocotb.start_soon(strobes())
+    await ClockCycles(dut.clk, 3)            # synchroniser
+    for _ in range(count):
+        await ClockCycles(dut.clk, L)
+        v = int(dut.uo_out.value); out.append(v - (v >> 7 << 8))
+    await ClockCycles(dut.clk, 4)
+    return out
+
+
 async def read_acc(dut):
     """Needs a command other than EMIT/GEMIT before it (NOP will do)."""
     v = 0
@@ -167,6 +197,27 @@ async def soup(dut):
             if k not in "m" or r.random() < .5:
                 await op(dut, NOP); assert await read_acc(dut) == g.acc and flag(dut) == g.ovf, (it, k)
     dut._log.info(f"gate: {hits} results, {ends} ends"); assert hits > 10 and ends > 10
+
+
+@cocotb.test()
+async def emit_random(dut):
+    """Requantisation at every shift, both activations, big and small accumulators,
+    timed bursts and handshakes."""
+    await reset(dut); r = random.Random(SEED + 40); g = GoldenEngine(); await clear(dut, g)
+    w = [s8(r) for _ in range(1024)]; await stream(dut, LOADW, w)
+    for b in w: g.loadw(b)
+    for it in range(64 * N):
+        g.cfg = random_cfg(r); g.cfg.n = it % 32; g.cfg.nhs = r.randint(0, 31); await config(dut, g)
+        await clear(dut, g, r.randint(0, 255)); x = [s8(r) for _ in range(r.choice([1, 2, 5, 60]))]
+        await stream(dut, MAC, x)
+        for b in x: g.mac(b)
+        if it & 32:
+            got = await emit_burst(dut, g, 8); want = [g.emit() for _ in range(8)]
+            assert got == want, (it, got, want)
+        else:
+            for _ in range(8):
+                await op(dut, NOP); k = await op(dut, EMIT); assert await result(dut) == g.emit(), it
+                assert k == emit_clocks(g) + 3, (k, emit_clocks(g), g.cfg.n, g.cfg.nhs, g.cfg.act)
 
 
 @cocotb.test()
@@ -290,8 +341,7 @@ async def real_layer(dut):
     for p in range(8):
         a = now(); await clear(dut, g); await stream(dut, MAC, X[p]); b = now()
         for v in X[p]: g.mac(v)
-        for _ in range(8):
-            await op(dut, EMIT); assert await result(dut) == g.emit()
+        assert await emit_burst(dut, g, 8) == [g.emit() for _ in range(8)]
         t[0] += b - a; t[1] += now() - b
     dut._log.info(f"REAL clocks: {t[0]:.0f} streaming, {t[1]:.0f} results, {(t[0] + t[1]) / 1792:.2f} per MAC")
 

@@ -87,3 +87,23 @@ module pe_drive #(
   assign x = a;
 `endif
 endmodule
+
+// Ripple adder, one cell row per bit. Chained adders that shift by one bit overlap
+// their carries, so each costs about one bit of delay.
+module pe_add #(
+    parameter W = 35
+) (
+    input  wire [W-1:0] a,
+    input  wire [W-1:0] b,
+    output wire [W-1:0] s
+);
+  wire [W:0] c;
+  assign c[0] = 1'b0;
+  genvar i;
+  generate for (i = 0; i < W; i = i + 1) begin : fa
+    wire p = a[i] ^ b[i];
+    assign s[i]   = p ^ c[i];
+    assign c[i+1] = p ? c[i] : b[i];
+  end endgenerate
+  wire _unused = c[W];
+endmodule
